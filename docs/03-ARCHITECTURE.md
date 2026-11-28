@@ -20,7 +20,7 @@ Read-only inspection on November 24, 2026. The original Git repositories and IT 
 flowchart LR
   Staff["Site staff and scoped support viewer"] --> App["OrderFlow native app"]
   App -->|"Authenticated REST"| API["Local OrderFlow service"]
-  App -->|"Scope-bound cache and drafts"| SQLite[("Mobile SQLite")]
+  App -->|"Scope-bound drafts and pending operations"| SQLite[("Mobile SQLite")]
   API --> PG[("Dedicated PostgreSQL")]
   Sales["CommerceHub release authority"] -.->|"Future approved event"| API
   API -.->|"Future approved inventory effects"| Stock["StockSync"]

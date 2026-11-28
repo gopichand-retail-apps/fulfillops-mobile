@@ -1,17 +1,23 @@
 import { useQuery } from "@tanstack/react-query"
 import { report } from "../../shared/contracts"
-import { request, sitePath } from "../data/client"
-import type { Login } from "../data/device"
+import { accessDenied, request, scoped, sitePath } from "../data/client"
 import { text } from "../shared/content"
 import { Card, Copy, ErrorNotice, Loading } from "../shared/ui"
+import { type Staff, siteQueryKey } from "./types"
 
-export default function Report({ login, siteId }: { login: Login; siteId: string }) {
+export default function Report({ staff, siteId }: { staff: Staff; siteId: string }) {
   const result = useQuery({
-    queryKey: ["report", siteId, login.token],
-    queryFn: ({ signal }) => request(sitePath(siteId, "report"), report, { token: login.token, signal }),
+    queryKey: siteQueryKey(staff, siteId, "report"),
+    refetchOnWindowFocus: "always",
+    queryFn: ({ signal }) =>
+      scoped(
+        (error) => staff.onDenied(siteId, error),
+        () => request(sitePath(siteId, "report"), report, { token: staff.login.token, signal }),
+      ),
   })
   const data = result.data
-  if (!data) return <Card>{result.isPending ? <Loading /> : <ErrorNotice error={result.error} />}</Card>
+  if (!data || accessDenied(result.error))
+    return <Card>{result.isPending ? <Loading /> : <ErrorNotice error={result.error} />}</Card>
   const date = (value: string) => new Date(value).toLocaleString(undefined, { timeZone: data.timeZone })
   const rows = [
     ["oldestReleased", data.oldestReleasedAt ? date(data.oldestReleasedAt) : text("notAvailable")],
@@ -24,6 +30,12 @@ export default function Report({ login, siteId }: { login: Login; siteId: string
     <Card>
       <Copy kind="h2">{text("report")}</Copy>
       <Copy kind="meta">{`${date(data.from)} → ${date(data.asOf)} · ${data.timeZone}`}</Copy>
+      {result.isError && (
+        <Copy kind="meta">
+          {text("stale")} · {date(data.asOf)}
+        </Copy>
+      )}
+      <ErrorNotice error={result.error} />
       {rows.map(([key, value]) => (
         <Copy key={key}>{`${text(key)} · ${value}`}</Copy>
       ))}

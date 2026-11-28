@@ -1,39 +1,44 @@
-import { type InfiniteData, useInfiniteQuery } from "@tanstack/react-query"
+import { useIsFocused } from "@react-navigation/native"
+import { type InfiniteData, useInfiniteQuery, useQueryClient } from "@tanstack/react-query"
 import { useState } from "react"
 import { FlatList, View } from "react-native"
 import { SafeAreaView } from "react-native-safe-area-context"
 import type { z } from "zod"
 import { page, type Summary } from "../../shared/contracts"
-import { ApiError, request, sitePath } from "../data/client"
+import { ApiError, accessDenied, request, scoped, sitePath } from "../data/client"
 import { type Label, text } from "../shared/content"
 import { Button, Card, Copy, ErrorNotice, Field, Loading, styles, useColors } from "../shared/ui"
 import Report from "./Report"
-import type { Screen, Staff } from "./types"
+import { type Screen, type Staff, siteQueryKey } from "./types"
 
 const filters = ["all", "available", "mine", "exception", "packed", "handed_over"] as const
-export const queueKey = (id: string, token: string) => ["queue", id, token]
 export default function Queue({ navigation, route, staff }: Screen<"Queue"> & { staff: Staff }) {
   const { siteId } = route.params
   const site = staff.sites.find((value) => value.id === siteId)
   const c = useColors()
+  const focused = useIsFocused()
+  const client = useQueryClient()
   const [find, setFind] = useState("")
   const [search, setSearch] = useState("")
   const [showReport, setShowReport] = useState(false)
   const [filter, setFilter] = useState<(typeof filters)[number]>("all")
   type WorkPage = z.infer<typeof page>
   const jobs = useInfiniteQuery<WorkPage, Error, InfiniteData<WorkPage, string>, readonly unknown[], string>({
-    queryKey: [...queueKey(siteId, staff.login.token), filter, search],
+    queryKey: siteQueryKey(staff, siteId, "queue", filter, search),
     enabled: !!site,
     initialPageParam: "",
     getNextPageParam: (last) => last.nextCursor,
-    refetchInterval: 10000,
+    refetchInterval: focused ? 10000 : false,
     queryFn: ({ pageParam, signal }) => {
       const values: string[] = []
       if (search) values.push(`reference=${encodeURIComponent(search)}`)
       if (pageParam) values.push(`cursor=${encodeURIComponent(pageParam)}`)
       if (filter === "mine" || filter === "available") values.push(`assignment=${filter}`)
       else if (filter !== "all") values.push(`status=${filter}`)
-      return request(sitePath(siteId, `work?${values.join("&")}`), page, { token: staff.login.token, signal })
+      return scoped(
+        (error) => staff.onDenied(siteId, error),
+        () => request(sitePath(siteId, `work?${values.join("&")}`), page, { token: staff.login.token, signal }),
+      )
     },
   })
   if (!site)
@@ -42,8 +47,13 @@ export default function Queue({ navigation, route, staff }: Screen<"Queue"> & { 
         <ErrorNotice error={new ApiError("SCOPE_UNAVAILABLE")} />
       </View>
     )
+  if (accessDenied(jobs.error)) return <ErrorNotice error={jobs.error} />
   const items = jobs.data?.pages.flatMap((part) => part.items) ?? []
   const last = jobs.data?.pages.at(-1)
+  function refresh() {
+    void jobs.refetch()
+    void client.invalidateQueries({ queryKey: siteQueryKey(staff, siteId, "report") })
+  }
   function row({ item }: { item: Summary }) {
     return (
       <Card>
@@ -69,18 +79,17 @@ export default function Queue({ navigation, route, staff }: Screen<"Queue"> & { 
         contentContainerStyle={styles.page}
         keyboardShouldPersistTaps="handled"
         refreshing={jobs.isRefetching}
-        onRefresh={() => {
-          void jobs.refetch()
-        }}
+        onRefresh={refresh}
         ListHeaderComponent={
           <View style={{ gap: 12 }}>
             <Copy kind="eyebrow">{text("training")}</Copy>
             <Copy kind="title">{site.name}</Copy>
             <Copy>{text("queueCaption")}</Copy>
+            <Button secondary label={text("recovery")} press={() => navigation.navigate("Recovery", { siteId })} />
             {site.roles.includes("supervisor") && (
               <>
                 <Button secondary={!showReport} label={text("report")} press={() => setShowReport(!showReport)} />
-                {showReport && <Report login={staff.login} siteId={siteId} />}
+                {showReport && <Report staff={staff} siteId={siteId} />}
               </>
             )}
             <Field
@@ -92,13 +101,7 @@ export default function Queue({ navigation, route, staff }: Screen<"Queue"> & { 
             />
             <View style={styles.row}>
               <Button secondary label={text("searchApply")} press={() => setSearch(find.trim())} />
-              <Button
-                secondary
-                label={text("refresh")}
-                press={() => {
-                  void jobs.refetch()
-                }}
-              />
+              <Button secondary label={text("refresh")} press={refresh} />
               {site.roles.includes("supervisor") && (
                 <Button label={text("create")} press={() => navigation.navigate("Release", { siteId })} />
               )}
@@ -115,7 +118,8 @@ export default function Queue({ navigation, route, staff }: Screen<"Queue"> & { 
             </View>
             {last && (
               <Copy kind="meta">
-                {new Date(last.asOf).toLocaleTimeString()} · {items.length} {text("workCount")}
+                {jobs.isError && `${text("stale")} · `}
+                {new Date(last.asOf).toLocaleString()} · {items.length} {text("workCount")}
               </Copy>
             )}
             {jobs.isError && <ErrorNotice error={jobs.error} />}

@@ -1,18 +1,19 @@
 import { DarkTheme, DefaultTheme, type LinkingOptions, NavigationContainer } from "@react-navigation/native"
 import { createNativeStackNavigator } from "@react-navigation/native-stack"
 import { focusManager, QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query"
-import { Component, type ReactNode, useEffect, useState } from "react"
+import { Component, type ReactNode, useEffect, useRef, useState } from "react"
 import { Alert, AppState, Linking, useColorScheme } from "react-native"
 import { SafeAreaProvider } from "react-native-safe-area-context"
 import { z } from "zod"
 import { uuid } from "../shared/contracts"
-import { ApiError, readSites, request } from "./data/client"
-import { deleteScopeIfSettled, forgetLogin, type Login, storedLogin } from "./data/device"
+import { ApiError, accessDenied, readSites, request } from "./data/client"
+import { clearReadCache, forgetLogin, type Login, prepareSignOut, storedLogin } from "./data/device"
 import Auth from "./features/Auth"
 import WorkDetail from "./features/Detail"
 import Queue from "./features/Queue"
+import Recovery from "./features/Recovery"
 import Release from "./features/Release"
-import type { RouteMap, Screen } from "./features/types"
+import { type RouteMap, type Screen, siteQueryScope, siteRoleKey } from "./features/types"
 import { text } from "./shared/content"
 import { Button, Card, Copy, ErrorNotice, Loading, Page } from "./shared/ui"
 
@@ -67,7 +68,11 @@ function Workspace({
   onReauthenticate: (value: Login) => void
 }) {
   const [signOutError, setSignOutError] = useState<unknown>()
-  const [blocked, setBlocked] = useState(false)
+  const [leaving, setLeaving] = useState(false)
+  const ending = useRef(false)
+  const [sessionDenied, setSessionDenied] = useState(false)
+  const [denied, setDenied] = useState<Record<string, ApiError>>({})
+  const [checkingSite, setCheckingSite] = useState<string>()
   const theme = useColorScheme() === "dark" ? DarkTheme : DefaultTheme
   const grants = useQuery({
     queryKey: ["grants", login.token],
@@ -75,16 +80,35 @@ function Workspace({
     refetchOnWindowFocus: "always",
   })
   const sites = grants.data?.sites ?? []
-  const staff = { login, sites }
+  const grantError = accessDenied(grants.error) ? grants.error : undefined
+  const invalid = sessionDenied || grantError?.status === 401
+  function onDenied(siteId: string, error: unknown) {
+    if (!accessDenied(error)) return
+    if (error.status === 401) setSessionDenied(true)
+    else setDenied((previous) => (previous[siteId] ? previous : { ...previous, [siteId]: error }))
+  }
+  const staff = { login, sites, onDenied }
+  const refreshGrants = grants.refetch
+  useEffect(() => {
+    if (Object.keys(denied).length && !invalid) void refreshGrants()
+  }, [denied, invalid, refreshGrants])
+  useEffect(() => {
+    const roles = new Map(grants.data?.sites.map((site) => [site.id, siteRoleKey(site)]))
+    client.removeQueries({
+      queryKey: ["site", login.token],
+      predicate: ({ queryKey }) => {
+        const id = String(queryKey[2])
+        return invalid || !!grantError || !!denied[id] || (!!grants.data && roles.get(id) !== queryKey[3])
+      },
+    })
+  }, [denied, grantError, grants.data, invalid, login.token])
+
   async function exit(discardDrafts = false) {
+    if (ending.current) return
+    ending.current = true
     setSignOutError(undefined)
-    setBlocked(false)
     try {
-      const outcome = await deleteScopeIfSettled(login, discardDrafts)
-      if (outcome === "pending") {
-        setBlocked(true)
-        return
-      }
+      const outcome = await prepareSignOut(login, discardDrafts)
       if (outcome === "draft") {
         Alert.alert(text("signOut"), text("discardDrafts"), [
           { text: text("dismiss"), style: "cancel" },
@@ -98,27 +122,37 @@ function Workspace({
         ])
         return
       }
-      try {
-        await request("/v1/sessions/current", z.undefined(), { method: "DELETE", token: login.token })
-      } catch (error) {
-        if (!(error instanceof ApiError) || error.status !== 401) throw error
-      }
+      setLeaving(true)
       await forgetLogin()
+      // Local sign-out must remain available even when the service cannot revoke the token immediately.
+      void request("/v1/sessions/current", z.undefined(), { method: "DELETE", token: login.token }).catch(
+        () => undefined,
+      )
       client.clear()
       onExit()
     } catch (error) {
       setSignOutError(error)
+    } finally {
+      ending.current = false
+      setLeaving(false)
     }
   }
-  if (grants.isPending)
+  if (leaving || grants.isPending)
     return (
       <Page>
         <Loading />
       </Page>
     )
-  const invalid = grants.error instanceof ApiError && grants.error.status === 401
-  if (invalid) return <Auth fixedLogin={login.login} onLogin={onReauthenticate} />
-  if (grants.isError && (!grants.data || invalid))
+  if (invalid)
+    return (
+      <Auth
+        fixedLogin={login.login}
+        onLogin={onReauthenticate}
+        onSignOut={() => void exit()}
+        signOutError={signOutError}
+      />
+    )
+  if (grants.isError && (!grants.data || grantError))
     return (
       <Page>
         <ErrorNotice error={grants.error} />
@@ -135,7 +169,6 @@ function Workspace({
             void exit()
           }}
         />
-        {blocked && <Copy kind="error">{text("confirmSignOut")}</Copy>}
         <ErrorNotice error={signOutError} />
       </Page>
     )
@@ -153,7 +186,6 @@ function Workspace({
             <Button label={text("queue")} press={() => navigation.navigate("Queue", { siteId: site.id })} />
           </Card>
         ))}
-        {blocked && <Copy kind="error">{text("confirmSignOut")}</Copy>}
         <ErrorNotice error={signOutError} />
         <Button
           secondary
@@ -166,6 +198,38 @@ function Workspace({
     )
   }
 
+  function siteScreenContent(siteId: string, routeKey: string, content: ReactNode) {
+    const site = sites.find((entry) => entry.id === siteId)
+    const error = denied[siteId]
+    if (!site || error) {
+      return (
+        <Page>
+          <ErrorNotice error={error ?? new ApiError("SCOPE_UNAVAILABLE")} />
+          <Button
+            label={text("retry")}
+            disabled={checkingSite !== undefined}
+            press={async () => {
+              setCheckingSite(siteId)
+              try {
+                const refreshed = await refreshGrants()
+                if (!refreshed.isSuccess || !refreshed.data.sites.some((entry) => entry.id === siteId)) return
+                client.removeQueries({ queryKey: siteQueryScope(login.token, siteId) })
+                setDenied((previous) => {
+                  const next = { ...previous }
+                  delete next[siteId]
+                  return next
+                })
+              } finally {
+                setCheckingSite(undefined)
+              }
+            }}
+          />
+        </Page>
+      )
+    }
+    return <ScreenBoundary key={`${routeKey}:${siteRoleKey(site)}`}>{content}</ScreenBoundary>
+  }
+
   return (
     <NavigationContainer theme={theme} linking={linking}>
       <Stack.Navigator initialRouteName="Sites">
@@ -173,25 +237,24 @@ function Workspace({
           {siteScreen}
         </Stack.Screen>
         <Stack.Screen name="Queue" options={{ title: text("queue") }}>
-          {(props) => (
-            <ScreenBoundary key={props.route.key}>
-              <Queue {...props} staff={staff} />
-            </ScreenBoundary>
-          )}
+          {(props) =>
+            siteScreenContent(props.route.params.siteId, props.route.key, <Queue {...props} staff={staff} />)
+          }
         </Stack.Screen>
         <Stack.Screen name="Detail" options={{ title: text("detail") }}>
-          {(props) => (
-            <ScreenBoundary key={props.route.key}>
-              <WorkDetail {...props} staff={staff} />
-            </ScreenBoundary>
-          )}
+          {(props) =>
+            siteScreenContent(props.route.params.siteId, props.route.key, <WorkDetail {...props} staff={staff} />)
+          }
         </Stack.Screen>
         <Stack.Screen name="Release" options={{ title: text("create") }}>
-          {(props) => (
-            <ScreenBoundary key={props.route.key}>
-              <Release {...props} staff={staff} />
-            </ScreenBoundary>
-          )}
+          {(props) =>
+            siteScreenContent(props.route.params.siteId, props.route.key, <Release {...props} staff={staff} />)
+          }
+        </Stack.Screen>
+        <Stack.Screen name="Recovery" options={{ title: text("recovery") }}>
+          {(props) =>
+            siteScreenContent(props.route.params.siteId, props.route.key, <Recovery {...props} staff={staff} />)
+          }
         </Stack.Screen>
       </Stack.Navigator>
     </NavigationContainer>
@@ -203,6 +266,7 @@ export default function App() {
   const [ready, setReady] = useState(false)
   useEffect(() => {
     let active = true
+    void clearReadCache().catch(() => undefined)
     storedLogin()
       .then((value) => {
         if (active) setLogin(value)
@@ -227,6 +291,7 @@ export default function App() {
             </Page>
           ) : login ? (
             <Workspace
+              key={login.token}
               login={login}
               onExit={() => setLogin(undefined)}
               onReauthenticate={(value) => {

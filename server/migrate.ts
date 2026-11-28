@@ -2,9 +2,7 @@ import { createHash } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import { pathToFileURL } from "node:url"
 import { type Database, openDatabase, transact } from "./db.ts"
-
-const migrations = ["001-work.sql", "002-inspection.sql"]
-export const schemaVersion = migrations.length
+import { migrations, schemaVersion } from "./schema.ts"
 
 export async function migrate(db: Database) {
   await transact(db, async (tx) => {

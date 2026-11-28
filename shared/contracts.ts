@@ -127,6 +127,14 @@ export const receipt = z.object({
   claim: claim.optional(),
   recordId: uuid.optional(),
 })
+export const reconciliationInput = z.strictObject({
+  tail: z.string().min(1).max(200),
+  payload: z.unknown(),
+})
+export const reconciliation = z.discriminatedUnion("outcome", [
+  z.object({ outcome: z.literal("committed"), receipt }),
+  z.object({ outcome: z.literal("closed_uncommitted"), operationId: uuid, closedAt: stamp }),
+])
 export const expected = z.strictObject({ expectedVersion: version })
 export const releaseClaim = expected.extend({ claimId: uuid, reason })
 export const reassign = releaseClaim.extend({ assigneeRef: uuid })
@@ -175,6 +183,7 @@ export type Role = z.infer<typeof role>
 export type Status = z.infer<typeof status>
 export type Action = z.infer<typeof actions>
 export type Receipt = z.infer<typeof receipt>
+export type Reconciliation = z.infer<typeof reconciliation>
 export type ReleaseInput = z.infer<typeof releaseInput>
 export type Summary = z.infer<typeof summary>
 export type Detail = z.infer<typeof detail>

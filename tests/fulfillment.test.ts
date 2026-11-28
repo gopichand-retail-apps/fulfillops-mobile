@@ -196,6 +196,15 @@ test("isolated PostgreSQL fulfillment, replay and role denial", async (t) => {
   const releaseKey = operation()
   const input = release("one")
   const accepted = ok(await mutate(supervisor.token, "/releases", input, releaseKey), contract.receipt, 201)
+  const releaseRecovery = {
+    path: `${sitePrefix}/operations/${releaseKey}/reconciliation`,
+    payload: { tail: "releases", payload: input },
+  }
+  assert.deepEqual(ok(await invoke({ ...releaseRecovery, token: supervisor.token }), contract.reconciliation), {
+    outcome: "committed",
+    receipt: accepted,
+  })
+  failure(await invoke({ ...releaseRecovery, token: viewer.token }), 403, "FORBIDDEN")
   assert.deepEqual(
     ok(await mutate(supervisor.token, "/releases", input, releaseKey), contract.receipt, 201),
     accepted,
@@ -289,7 +298,83 @@ test("isolated PostgreSQL fulfillment, replay and role denial", async (t) => {
     409,
     "TRANSITION_DENIED",
   )
-  assert.equal(ok(await pick(lineA.id, "0012345678905", 1, 2), contract.receipt, 201).status, "picking")
+  const pickPath = `${workPath}/lines/${lineA.id}/picks`
+  const pickBody = { claimId, productRef: "0012345678905", pickedEach: 1, expectedVersion: 2, source: "manual" }
+  const reconcile = (token: string, key: string, payload = pickBody) =>
+    invoke({
+      token,
+      path: `${sitePrefix}/operations/${key}/reconciliation`,
+      payload: { tail: pickPath.slice(1), payload },
+    })
+  const disposition = contract.reconciliation
+  const undeliveredKey = operation()
+  failure(await read(winner.token, `/operations/${undeliveredKey}`), 404, "RECEIPT_UNAVAILABLE")
+  const closed = ok(await reconcile(winner.token, undeliveredKey), disposition)
+  assert.equal(closed.outcome, "closed_uncommitted")
+  await close(service.api)
+  service = await listen(db)
+  assert.deepEqual(ok(await reconcile(winner.token, undeliveredKey), disposition), closed)
+  failure(
+    await reconcile(winner.token, undeliveredKey, { ...pickBody, pickedEach: 2 }),
+    409,
+    "IDEMPOTENCY_MISMATCH",
+  )
+  failure(await mutate(winner.token, pickPath, pickBody, undeliveredKey), 409, "OPERATION_CLOSED")
+  assert.equal(ok(await read(winner.token, workPath), contract.detail).lines?.[0]?.pickedUnits, 0)
+
+  const deliveredKey = operation()
+  const pickGate = await owner.connect()
+  let original: contract.Receipt
+  let gateHeld = false
+  try {
+    await pickGate.query("BEGIN")
+    gateHeld = true
+    await pickGate.query("SELECT 1 FROM work WHERE id=$1 FOR UPDATE", [accepted.workId])
+    const delivery = mutate(winner.token, pickPath, pickBody, deliveredKey)
+    const waitFor = async (fragment: string) => {
+      for (let attempt = 0; attempt < 40; attempt++) {
+        const count = await db.query<{ found: number }>(
+          `SELECT count(*)::int AS found FROM pg_stat_activity WHERE usename=current_user AND wait_event_type='Lock' AND query LIKE $1`,
+          [`%${fragment}%`],
+        )
+        if (count.rows[0]?.found) return
+        await delay(25)
+      }
+      assert.fail(`Expected a waiting transaction for ${fragment}`)
+    }
+    await waitFor("FOR UPDATE OF w")
+    const resolution = reconcile(winner.token, deliveredKey)
+    await waitFor("pg_advisory_xact_lock")
+    await pickGate.query("ROLLBACK")
+    gateHeld = false
+    original = ok(await delivery, contract.receipt, 201)
+    assert.deepEqual(ok(await resolution, disposition), { outcome: "committed", receipt: original })
+  } finally {
+    if (gateHeld) await pickGate.query("ROLLBACK")
+    pickGate.release()
+  }
+  assert.equal(original.status, "picking")
+  await close(service.api)
+  service = await listen(db)
+  assert.deepEqual(ok(await read(winner.token, `/operations/${deliveredKey}`), contract.receipt), original)
+  await owner.query(
+    "UPDATE operation_receipt SET committed_at=clock_timestamp()-interval '8 days' WHERE operation_id=$1",
+    [deliveredKey],
+  )
+  failure(await read(winner.token, `/operations/${deliveredKey}`), 404, "RECEIPT_UNAVAILABLE")
+  failure(await reconcile(loser.token, deliveredKey), 404, "WORK_UNAVAILABLE")
+  failure(await read(loser.token, `/operations/${deliveredKey}`), 404, "RECEIPT_UNAVAILABLE")
+  failure(
+    await mutate(loser.token, pickPath, { ...pickBody, expectedVersion: 3 }, deliveredKey),
+    403,
+    "CLAIM_NOT_OWNED",
+  )
+  failure(await reconcile(winner.token, deliveredKey, { ...pickBody, pickedEach: 2 }), 409, "IDEMPOTENCY_MISMATCH")
+  assert.deepEqual(ok(await reconcile(winner.token, deliveredKey), disposition), {
+    outcome: "committed",
+    receipt: original,
+  })
+  assert.equal(ok(await read(winner.token, workPath), contract.detail).lines?.[0]?.pickedUnits, 1)
   const shortage = ok(
     await mutate(winner.token, `${workPath}/lines/${lineA.id}/shortages`, {
       claimId,
@@ -512,6 +597,28 @@ test("isolated PostgreSQL fulfillment, replay and role denial", async (t) => {
   assert.ok(bounded.nextCursor)
   for (const limit of [20, 21, 22, 23]) await read(supervisor.token, `/work?limit=${limit}`)
   failure(await read(supervisor.token, `/work?limit=100&cursor=${bounded.nextCursor}`), 409, "CURSOR_EXPIRED")
+  await owner.query("INSERT INTO membership (site_id,person_id,roles) VALUES ($1,$2,ARRAY['support'])", [
+    otherSite,
+    supervisor.personId,
+  ])
+  await owner.query("UPDATE membership SET revoked_at=clock_timestamp() WHERE site_id=$1 AND person_id=$2", [
+    siteId,
+    supervisor.personId,
+  ])
+  for (const path of ["/work", "/report", workPath]) {
+    failure(await read(supervisor.token, path), 404, "SCOPE_UNAVAILABLE")
+  }
+  const remainingGrants = ok(await invoke({ path: "/v1/sites", token: supervisor.token }), contract.sites)
+  assert.deepEqual(
+    remainingGrants.sites.map((site) => site.id),
+    [otherSite],
+  )
+  const laterSite = `/v1/sites/${otherSite}`
+  assert.deepEqual(
+    ok(await invoke({ path: `${laterSite}/work`, token: supervisor.token }), contract.page).items,
+    [],
+  )
+  failure(await invoke({ path: laterSite + workPath, token: supervisor.token }), 404, "WORK_UNAVAILABLE")
   await revoke(owner, siteId, winner.loginId)
   failure(await read(winner.token, `/operations/${wonKey}`), 401, "UNAUTHENTICATED")
   assert.equal((await invoke({ path: "/v1/sessions/current", token: viewer.token, method: "DELETE" })).status, 204)

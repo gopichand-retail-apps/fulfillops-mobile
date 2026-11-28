@@ -7,6 +7,14 @@ export type RouteMap = {
   Queue: { siteId: string }
   Detail: { siteId: string; workId: string }
   Release: { siteId: string }
+  Recovery: { siteId: string }
 }
 export type Screen<T extends keyof RouteMap> = NativeStackScreenProps<RouteMap, T>
-export type Staff = { login: Login; sites: Site[] }
+export type Staff = { login: Login; sites: Site[]; onDenied: (siteId: string, error: unknown) => void }
+
+export const siteQueryScope = (token: string, siteId: string) => ["site", token, siteId]
+export const siteRoleKey = (site: Site) => [...site.roles].sort().join(",")
+export function siteQueryKey(staff: Staff, siteId: string, ...key: string[]) {
+  const site = staff.sites.find((entry) => entry.id === siteId)
+  return [...siteQueryScope(staff.login.token, siteId), site ? siteRoleKey(site) : "", ...key]
+}

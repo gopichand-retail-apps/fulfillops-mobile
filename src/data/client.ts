@@ -32,11 +32,12 @@ export async function request<T>(path: string, schema: z.ZodType<T>, options: Op
       body: options.payload === undefined ? undefined : JSON.stringify(options.payload),
       signal: controller.signal,
     })
-    const data: unknown = result.status === 204 ? undefined : await result.json()
     if (!result.ok) {
+      const data: unknown = await result.json().catch(() => undefined)
       const problem = contracts.errorBody.safeParse(data)
       throw new ApiError(problem.success ? problem.data.code : "UNKNOWN", result.status)
     }
+    const data: unknown = result.status === 204 ? undefined : await result.json()
     return schema.parse(data)
   } catch (error) {
     if (error instanceof ApiError) throw error
@@ -49,4 +50,22 @@ export async function request<T>(path: string, schema: z.ZodType<T>, options: Op
 export const sitePath = (id: string, tail: string) => `/v1/sites/${id}/${tail}`
 export function readSites(token: string) {
   return request("/v1/sites", contracts.sites, { token })
+}
+
+export function accessDenied(error: unknown): error is ApiError {
+  return (
+    error instanceof ApiError &&
+    (error.status === 401 ||
+      error.status === 403 ||
+      (error.status === 404 && ["SCOPE_UNAVAILABLE", "WORK_UNAVAILABLE", "LINE_UNAVAILABLE"].includes(error.code)))
+  )
+}
+
+export async function scoped<T>(onError: (error: unknown) => void, operation: () => Promise<T>): Promise<T> {
+  try {
+    return await operation()
+  } catch (error) {
+    onError(error)
+    throw error
+  }
 }

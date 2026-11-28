@@ -1,25 +1,17 @@
+import { useIsFocused } from "@react-navigation/native"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useEffect, useRef, useState } from "react"
 import { View } from "react-native"
 import { z } from "zod"
-import { type Action, detail, uuid, type Detail as WorkDetail } from "../../shared/contracts"
-import { ApiError, request, sitePath } from "../data/client"
-import {
-  clearLocal,
-  getLocal,
-  type Pending,
-  readPending,
-  recover,
-  saveLocal,
-  sendOperation,
-  siteScope,
-} from "../data/device"
+import { type Action, detail, uuid } from "../../shared/contracts"
+import { ApiError, accessDenied, request, scoped, sitePath } from "../data/client"
+import { getLocal, type Pending, readPending, recover, saveLocal, sendOperation, siteScope } from "../data/device"
 import { message, text } from "../shared/content"
 import { Button, Card, Copy, ErrorNotice, Loading, Page, styles } from "../shared/ui"
 import ActionForm from "./ActionForm"
 import { newForm, workOperation } from "./action-fields"
-import { queueKey } from "./Queue"
-import type { Screen, Staff } from "./types"
+import { OperationCard } from "./Recovery"
+import { type Screen, type Staff, siteQueryKey } from "./types"
 
 const pickDraft = z.object({
   lineId: uuid,
@@ -28,45 +20,40 @@ const pickDraft = z.object({
   source: z.enum(["manual", "camera"]),
   reason: z.string().max(240),
 })
-const cached = z.object({ details: detail, storedAt: z.number() })
 export default function Detail({ route, staff }: Screen<"Detail"> & { staff: Staff }) {
   const { siteId, workId } = route.params
   const valid = uuid.safeParse(workId).success && staff.sites.some((site) => site.id === siteId)
   const scope = siteScope(staff.login, siteId)
-  const [saved, setSaved] = useState<WorkDetail>()
+  const focused = useIsFocused()
   const [pending, setPending] = useState<Pending>()
+  const [pendingReady, setPendingReady] = useState(false)
   const [action, setAction] = useState<Action>()
   const [form, setForm] = useState(newForm)
-  const [notice, setNotice] = useState<"submitted" | "draftSaved">()
+  const [notice, setNotice] = useState<"submitted" | "draftSaved" | "closedUncommitted">()
   const [error, setError] = useState<unknown>()
   const [busy, setBusy] = useState(false)
   const running = useRef(false)
   const client = useQueryClient()
   const query = useQuery({
-    queryKey: ["detail", siteId, workId, staff.login.token],
-    enabled: valid,
+    queryKey: siteQueryKey(staff, siteId, "detail", workId),
+    enabled: valid && focused,
     refetchOnWindowFocus: "always",
-    queryFn: async ({ signal }) => {
-      const current = await request(sitePath(siteId, `work/${workId}`), detail, {
-        token: staff.login.token,
-        signal,
-      })
-      await saveLocal(scope, `cache:${workId}`, { details: current, storedAt: Date.now() }).catch(() => undefined)
-      return current
-    },
+    queryFn: ({ signal }) =>
+      scoped(
+        (error) => staff.onDenied(siteId, error),
+        () => request(sitePath(siteId, `work/${workId}`), detail, { token: staff.login.token, signal }),
+      ),
   })
   useEffect(() => {
-    if (!valid) return
+    if (!valid || !focused) return
     let active = true
-    getLocal(scope, `cache:${workId}`)
-      .then((raw) => {
-        const value = cached.safeParse(raw)
-        if (active && value.success && Date.now() - value.data.storedAt < 86400000) setSaved(value.data.details)
-      })
-      .catch(() => undefined)
+    setPendingReady(false)
     readPending(scope, workId)
       .then((value) => {
-        if (active) setPending(value)
+        if (active) {
+          setPending(value)
+          setPendingReady(true)
+        }
       })
       .catch((error) => {
         if (active) setError(error)
@@ -74,13 +61,13 @@ export default function Detail({ route, staff }: Screen<"Detail"> & { staff: Sta
     return () => {
       active = false
     }
-  }, [scope, workId, valid])
-  const denied = query.error instanceof ApiError && [401, 403, 404].includes(query.error.status)
-  const current = denied ? undefined : (query.data ?? saved)
+  }, [scope, workId, valid, focused])
+  const denied = accessDenied(query.error)
+  const current = denied ? undefined : query.data
   const live = !!query.data && !query.isError
   const allowDraft = !live && !denied && !!current?.allowedActions.includes("pick")
   async function mutate(skipAction = false) {
-    if (running.current || (!pending && (!action || !current || !live))) return
+    if (running.current || !pendingReady || denied || (!pending && (!action || !current || !live))) return
     if (pending && !skipAction) return
     running.current = true
     setBusy(true)
@@ -88,15 +75,16 @@ export default function Detail({ route, staff }: Screen<"Detail"> & { staff: Sta
     setNotice(undefined)
     try {
       const options = { login: staff.login, siteId, item: workId }
-      if (pending) await recover({ ...options, pending })
-      else if (action && current) await sendOperation({ ...options, ...workOperation(action, current, form) })
-      if (action === "pick") await clearLocal(scope, `draft:${workId}`)
+      const result = pending ? await recover({ ...options, operationId: pending.key }) : undefined
+      if (!pending && action && current)
+        await sendOperation({ ...options, ...workOperation(action, current, form) })
       setPending(undefined)
       setAction(undefined)
-      setNotice("submitted")
-      void client.invalidateQueries({ queryKey: queueKey(siteId, staff.login.token) })
+      setNotice(result?.outcome === "closed_uncommitted" ? "closedUncommitted" : "submitted")
+      void client.invalidateQueries({ queryKey: siteQueryKey(staff, siteId, "queue") })
       await query.refetch()
     } catch (error) {
+      staff.onDenied(siteId, error)
       setError(error)
       await readPending(scope, workId).then(setPending).catch(setError)
       void query.refetch()
@@ -162,7 +150,9 @@ export default function Detail({ route, staff }: Screen<"Detail"> & { staff: Sta
       <Copy kind="meta">{text("external")}</Copy>
       {!live && (
         <Card>
-          <Copy>{text("stale")}</Copy>
+          <Copy>
+            {text("stale")} · {new Date(query.dataUpdatedAt).toLocaleString()}
+          </Copy>
           <ErrorNotice error={query.error} />
           <Button
             secondary
@@ -179,20 +169,8 @@ export default function Detail({ route, staff }: Screen<"Detail"> & { staff: Sta
           <Copy>{text(notice)}</Copy>
         </View>
       )}
-      {pending && (
-        <Card>
-          <Copy kind="h2">{text("pending")}</Copy>
-          <Copy>{text("pendingHelp")}</Copy>
-          <Button
-            label={text("reconcile")}
-            disabled={busy}
-            press={() => {
-              void mutate(true)
-            }}
-          />
-        </Card>
-      )}
-      {!pending && (live || allowDraft) && (
+      {pending && <OperationCard pending={pending} busy={busy} resolve={() => void mutate(true)} />}
+      {pendingReady && !pending && (live || allowDraft) && (
         <View style={styles.row}>
           {current.allowedActions
             .filter((value) => live || value === "pick")
@@ -215,7 +193,7 @@ export default function Detail({ route, staff }: Screen<"Detail"> & { staff: Sta
             ))}
         </View>
       )}
-      {!pending && formAllowed && (
+      {pendingReady && !pending && formAllowed && (
         <ActionForm
           key={action}
           action={action}

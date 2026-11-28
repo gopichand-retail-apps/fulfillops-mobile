@@ -8,7 +8,17 @@ import { type Login, storeLogin } from "../data/device"
 import { text } from "../shared/content"
 import { Button, Card, Copy, ErrorNotice, Field, Page } from "../shared/ui"
 
-export default function Auth({ onLogin, fixedLogin }: { onLogin: (login: Login) => void; fixedLogin?: string }) {
+export default function Auth({
+  onLogin,
+  fixedLogin,
+  onSignOut,
+  signOutError,
+}: {
+  onLogin: (login: Login) => void
+  fixedLogin?: string
+  onSignOut?: () => void
+  signOutError?: unknown
+}) {
   const [mode, setMode] = useState<"sign-in" | "invite">("sign-in")
   const [login, setLogin] = useState(fixedLogin ?? "")
   const [password, setPassword] = useState("")
@@ -108,6 +118,8 @@ export default function Auth({ onLogin, fixedLogin }: { onLogin: (login: Login) 
               disabled={busy}
             />
           )}
+          {onSignOut && <Button secondary label={text("signOut")} press={onSignOut} disabled={busy} />}
+          <ErrorNotice error={signOutError} />
         </Card>
       </Page>
     </SafeAreaView>

@@ -6,9 +6,9 @@ import { type ReleaseInput, releaseInput } from "../../shared/contracts"
 import { ApiError } from "../data/client"
 import { type Pending, readPending, recover, sendOperation, siteScope } from "../data/device"
 import { text } from "../shared/content"
-import { Button, Card, Copy, ErrorNotice, Field, Page, styles } from "../shared/ui"
-import { queueKey } from "./Queue"
-import type { Screen, Staff } from "./types"
+import { Button, Card, Copy, ErrorNotice, Field, Loading, Page, styles } from "../shared/ui"
+import { OperationCard } from "./Recovery"
+import { type Screen, type Staff, siteQueryKey } from "./types"
 
 const fields = ["sourceRelease", "sourceOrder", "sourceRevision", "authority", "priority", "dueAt"] as const
 type Entry = Record<(typeof fields)[number], string>
@@ -32,6 +32,7 @@ const blank = (): EntryLine => ({
 export default function Release({ route, staff, navigation }: Screen<"Release"> & { staff: Staff }) {
   const { siteId } = route.params
   const site = staff.sites.find((value) => value.id === siteId)
+  const focused = useIsFocused()
   const [info, setInfo] = useState<Entry>({
     sourceRelease: "",
     sourceOrder: "",
@@ -44,13 +45,30 @@ export default function Release({ route, staff, navigation }: Screen<"Release"> 
   const [preview, setPreview] = useState<ReleaseInput>()
   const [error, setError] = useState<unknown>()
   const [pending, setPending] = useState<Pending>()
+  const [pendingReady, setPendingReady] = useState(false)
+  const [closed, setClosed] = useState(false)
   const [busy, setBusy] = useState(false)
   const running = useRef(false)
   const client = useQueryClient()
   const scope = siteScope(staff.login, siteId)
   useEffect(() => {
-    readPending(scope, "create").then(setPending).catch(setError)
-  }, [scope])
+    if (!focused) return
+    let active = true
+    setPendingReady(false)
+    readPending(scope, "create")
+      .then((value) => {
+        if (active) {
+          setPending(value)
+          setPendingReady(true)
+        }
+      })
+      .catch((error) => {
+        if (active) setError(error)
+      })
+    return () => {
+      active = false
+    }
+  }, [scope, focused])
   function review() {
     const checked = releaseInput.safeParse({
       sourceReleaseRef: info.sourceRelease,
@@ -75,18 +93,27 @@ export default function Release({ route, staff, navigation }: Screen<"Release"> 
     } else setError(new ApiError("INVALID_INPUT"))
   }
   async function submit() {
-    if (running.current || (!preview && !pending)) return
+    if (running.current || !pendingReady || (!preview && !pending)) return
     running.current = true
     setBusy(true)
     setError(undefined)
+    setClosed(false)
     try {
       const base = { login: staff.login, siteId, item: "create" }
-      const result = pending
-        ? await recover({ ...base, pending })
+      const recovered = pending && (await recover({ ...base, operationId: pending.key }))
+      if (recovered && recovered.outcome === "closed_uncommitted") {
+        setPending(undefined)
+        setPreview(undefined)
+        setClosed(true)
+        return
+      }
+      const result = recovered
+        ? recovered.receipt
         : await sendOperation({ ...base, tail: "releases", payload: preview })
-      void client.invalidateQueries({ queryKey: queueKey(siteId, staff.login.token) })
+      void client.invalidateQueries({ queryKey: siteQueryKey(staff, siteId, "queue") })
       navigation.replace("Detail", { siteId, workId: result.workId })
     } catch (error) {
+      staff.onDenied(siteId, error)
       setError(error)
       await readPending(scope, "create").then(setPending).catch(setError)
     } finally {
@@ -105,18 +132,13 @@ export default function Release({ route, staff, navigation }: Screen<"Release"> 
       <Copy kind="title">{text("create")}</Copy>
       <Copy>{text("releaseHelp")}</Copy>
       <ErrorNotice error={error} />
-      {pending ? (
-        <Card>
-          <Copy kind="h2">{text("pending")}</Copy>
-          <Copy>{text("pendingHelp")}</Copy>
-          <Button
-            label={text("reconcile")}
-            press={() => {
-              void submit()
-            }}
-            disabled={busy}
-          />
-        </Card>
+      {closed && <Copy>{text("closedUncommitted")}</Copy>}
+      {!pendingReady ? (
+        error ? null : (
+          <Loading />
+        )
+      ) : pending ? (
+        <OperationCard pending={pending} busy={busy} resolve={() => void submit()} />
       ) : preview ? (
         <Card>
           <Copy kind="h2">{preview.sourceOrderRef}</Copy>
@@ -187,3 +209,5 @@ export default function Release({ route, staff, navigation }: Screen<"Release"> 
     </Page>
   )
 }
+
+import { useIsFocused } from "@react-navigation/native"

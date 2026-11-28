@@ -83,7 +83,7 @@ export function allowedActions(work: Work, scope: Scope): Action[] {
   return actions
 }
 
-function fullDetail(scope: Scope, work: Work) {
+export function fullDetail(scope: Scope, work: Work) {
   return (
     scope.roles.includes("supervisor") ||
     (scope.roles.includes("picker") && (work.status === "released" || work.assignee === scope.actor.id)) ||

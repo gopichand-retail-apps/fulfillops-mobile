@@ -4,7 +4,7 @@ import * as schemas from "../../shared/contracts.ts"
 import type { Database, Tx } from "../db.ts"
 import { check, Failure } from "../failure.ts"
 import type { Scope } from "../identity/session.ts"
-import { changeWork, createRelease, getReceipt, type Outcome } from "./commands.ts"
+import { changeWork, createRelease, getReceipt, type Outcome, reconcileOperation } from "./commands.ts"
 import { WorkQueue } from "./queue.ts"
 import { readDetail, type Work } from "./records.ts"
 import { readReport } from "./reports.ts"
@@ -95,6 +95,23 @@ const routes: CommandRoute[] = [
 const rolesFor = (name: string): Role[] =>
   name === "release.create" ? ["supervisor"] : (routes.find((route) => route.name === name)?.roles ?? [])
 
+const workPath = /^work\/([^/]+)(?:\/(.+))?$/
+const releaseCommand = { name: "release.create", permission: rolesFor("release.create") }
+
+function workCommand(path: string) {
+  const match = workPath.exec(path)
+  if (!match?.[2]) return
+  const tail = match[2]
+  const route = routes.find((item) => item.path.test(tail))
+  if (!route) return
+  const id = route.path.exec(tail)?.[1]
+  return {
+    route,
+    workId: check(schemas.uuid, match[1]),
+    resource: id ? check(schemas.uuid, id) : undefined,
+  }
+}
+
 export function fulfillment(db: Database) {
   const queue = new WorkQueue()
   return async (exchange: {
@@ -110,12 +127,31 @@ export function fulfillment(db: Database) {
     if (method === "GET" && tail === "work")
       return { status: 200, data: await queue.list(db, scope, exchange.query) }
     if (method === "GET" && tail === "report") return { status: 200, data: await readReport(db, scope) }
-    const work = /^work\/([^/]+)(?:\/(.+))?$/.exec(tail)
+    const work = workPath.exec(tail)
     const operation = /^operations\/([^/]+)$/.exec(tail)
+    const reconciliation = /^operations\/([^/]+)\/reconciliation$/.exec(tail)
     if (method === "GET" && work && !work[2])
       return { status: 200, data: await readDetail(db, scope, check(schemas.uuid, work[1])) }
     if (method === "GET" && operation)
       return { status: 200, data: await getReceipt(db, scope, check(schemas.uuid, operation[1]), rolesFor) }
+    if (method === "POST" && reconciliation) {
+      const { tail: original, payload } = check(schemas.reconciliationInput, await exchange.body())
+      const base = { scope, key: check(schemas.uuid, reconciliation[1]), correlationId: exchange.correlationId }
+      if (original === "releases") {
+        const input = check(schemas.releaseInput, payload)
+        return { status: 200, data: await reconcileOperation(db, { ...base, ...releaseCommand }, input) }
+      }
+      const target = workCommand(original)
+      if (!target) throw new Failure(422, "INVALID_INPUT")
+      const { route, workId, resource } = target
+      const data = await reconcileOperation(
+        db,
+        { ...base, name: route.name, permission: route.roles },
+        { resource, body: route.parse(payload) },
+        workId,
+      )
+      return { status: 200, data }
+    }
     if (method === "POST" && tail === "releases") {
       const body = check(schemas.releaseInput, await exchange.body())
       const data = await createRelease(
@@ -124,19 +160,16 @@ export function fulfillment(db: Database) {
           scope,
           key: exchange.operation(),
           correlationId: exchange.correlationId,
-          name: "release.create",
-          permission: ["supervisor"],
+          ...releaseCommand,
         },
         body,
       )
       return { status: 201, data }
     }
     if (method === "POST" && work?.[2]) {
-      const tail = work[2]
-      const route = routes.find((item) => item.path.test(tail))
-      if (route) {
-        const id = route.path.exec(tail)?.[1]
-        const resource = id ? check(schemas.uuid, id) : undefined
+      const target = workCommand(tail)
+      if (target) {
+        const { route, workId, resource } = target
         const body = route.parse(await exchange.body())
         const command = {
           scope,
@@ -144,7 +177,7 @@ export function fulfillment(db: Database) {
           correlationId: exchange.correlationId,
           name: route.name,
           permission: route.roles,
-          workId: check(schemas.uuid, work[1]),
+          workId,
           expectedVersion: body.expectedVersion,
         }
         const data = await changeWork(db, command, { resource, body }, (tx, w) =>

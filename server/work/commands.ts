@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto"
-import type { Receipt, ReleaseInput, Role, Status } from "../../shared/contracts.ts"
+import type { Receipt, Reconciliation, ReleaseInput, Role, Status } from "../../shared/contracts.ts"
 import { type Database, type Tx, transact } from "../db.ts"
 import { allow, Failure } from "../failure.ts"
 import { digest } from "../identity/credentials.ts"
 import type { Scope } from "../identity/session.ts"
-import { project, type Work, workRow } from "./records.ts"
+import { fullDetail, project, type Work, workRow } from "./records.ts"
 
 export type Command = { scope: Scope; key: string; name: string; correlationId: string; permission: Role[] }
 export type WorkCommand = Command & { workId: string; expectedVersion: number }
@@ -21,17 +21,33 @@ function fingerprint(command: Command, input: unknown, workId?: string) {
   return digest(JSON.stringify([command.name, workId, input]))
 }
 
-async function recover(tx: Tx, command: Command, print: string): Promise<Receipt | undefined> {
+async function lockOperation(tx: Tx, command: Command) {
   const { scope, key } = command
   await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
     `${scope.siteId}:${scope.actor.id}:${key}`,
   ])
+  return [scope.siteId, scope.actor.id, key]
+}
+
+async function closedOperation(tx: Tx, ids: string[], print: string) {
+  const row = (
+    await tx.query<{ fingerprint: string; closed_at: Date }>(
+      "SELECT fingerprint, closed_at FROM operation_closure WHERE site_id=$1 AND actor=$2 AND operation_id=$3",
+      ids,
+    )
+  ).rows[0]
+  if (row) allow(row.fingerprint === print, "IDEMPOTENCY_MISMATCH")
+  return row?.closed_at
+}
+
+async function recover(tx: Tx, command: Command, print: string): Promise<Receipt | undefined> {
+  const ids = await lockOperation(tx, command)
   const existing = (
     await tx.query<{ fingerprint: string; receipt: Receipt | null }>(
       `SELECT fingerprint,
     CASE WHEN committed_at > clock_timestamp()-interval '7 days' THEN receipt END AS receipt
     FROM operation_receipt WHERE site_id=$1 AND actor=$2 AND operation_id=$3`,
-      [scope.siteId, scope.actor.id, key],
+      ids,
     )
   ).rows[0]
   if (existing) {
@@ -39,6 +55,54 @@ async function recover(tx: Tx, command: Command, print: string): Promise<Receipt
     allow(existing.receipt, "RECEIPT_WINDOW_EXPIRED")
     return existing.receipt
   }
+  allow(!(await closedOperation(tx, ids, print)), "OPERATION_CLOSED")
+}
+
+async function receiptEvidence(db: Database | Tx, scope: Scope, key: string, includeExpired: boolean) {
+  return (
+    await db.query<{ command: string; fingerprint: string; receipt: Receipt; history_matched: boolean }>(
+      `SELECT r.command,r.fingerprint,r.receipt, EXISTS (
+        SELECT 1 FROM work_event e WHERE e.work_id=r.work_id AND e.actor=r.actor AND e.type=r.command
+        AND e.revision=(r.receipt->>'revision')::integer
+      ) AS history_matched FROM operation_receipt r JOIN work w ON w.id=r.work_id
+      WHERE r.site_id=$1 AND r.actor=$2 AND r.operation_id=$3 AND w.site_id=$1 AND w.business_id=$4
+      AND ($5 OR r.committed_at>clock_timestamp()-interval '7 days')`,
+      [scope.siteId, scope.actor.id, key, scope.businessId, includeExpired],
+    )
+  ).rows[0]
+}
+
+export async function reconcileOperation(
+  db: Database,
+  command: Command,
+  input: unknown,
+  workId?: string,
+): Promise<Reconciliation> {
+  const { scope, key, permission } = command
+  allow(access(scope, permission), "FORBIDDEN", 403)
+  const print = fingerprint(command, input, workId)
+  return transact(db, async (tx) => {
+    // Serialize with original delivery. A missing receipt alone cannot prove the command will not commit.
+    const ids = await lockOperation(tx, command)
+    const committed = await receiptEvidence(tx, scope, key, true)
+    if (committed) {
+      allow(committed.fingerprint === print, "IDEMPOTENCY_MISMATCH")
+      allow(committed.history_matched, "OPERATION_HISTORY_UNAVAILABLE", 503)
+      return { outcome: "committed", receipt: committed.receipt }
+    }
+    let closedAt = await closedOperation(tx, ids, print)
+    if (!closedAt) {
+      if (workId) allow(fullDetail(scope, await workRow(tx, scope, workId)), "WORK_UNAVAILABLE", 404)
+      closedAt = (
+        await tx.query<{ closed_at: Date }>(
+          "INSERT INTO operation_closure (site_id,actor,operation_id,fingerprint) VALUES ($1,$2,$3,$4) RETURNING closed_at",
+          [...ids, print],
+        )
+      ).rows[0]?.closed_at
+      allow(closedAt, "COMMIT_FAILED", 503)
+    }
+    return { outcome: "closed_uncommitted", operationId: key, closedAt: closedAt.toISOString() }
+  })
 }
 async function save(
   tx: Tx,
@@ -163,13 +227,8 @@ export async function changeWork(
 }
 
 export async function getReceipt(db: Database, scope: Scope, key: string, rolesFor: (command: string) => Role[]) {
-  const result = (
-    await db.query<{ command: string; receipt: Receipt }>(
-      `SELECT command,receipt FROM operation_receipt
-    WHERE site_id=$1 AND actor=$2 AND operation_id=$3 AND committed_at>clock_timestamp()-interval '7 days'`,
-      [scope.siteId, scope.actor.id, key],
-    )
-  ).rows[0]
+  const result = await receiptEvidence(db, scope, key, false)
   allow(result && access(scope, rolesFor(result.command)), "RECEIPT_UNAVAILABLE", 404)
+  allow(result.history_matched, "OPERATION_HISTORY_UNAVAILABLE", 503)
   return result.receipt
 }

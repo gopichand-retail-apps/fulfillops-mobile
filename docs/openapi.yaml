@@ -398,6 +398,59 @@ paths:
           $ref: "#/components/responses/Error"
         default:
           $ref: "#/components/responses/Error"
+  /v1/sites/{siteId}/operations/{operationId}/reconciliation:
+    parameters:
+      - $ref: "#/components/parameters/SiteId"
+      - $ref: "#/components/parameters/OperationId"
+    post:
+      operationId: reconcileOperation
+      summary: Recover the original receipt from work history or close an uncommitted operation.
+      description: Requires the original actor, current site grant, and the command role. Closing prevents late delivery with the same key.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [tail, payload]
+              properties:
+                tail:
+                  type: string
+                  minLength: 1
+                  maxLength: 200
+                  example: releases
+                  description: Original command path relative to the site prefix, without a leading slash.
+                payload:
+                  type: object
+                  description: Original request body, validated against the original command.
+      responses:
+        "200":
+          description: The matching work event and original receipt, or a durable closure.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required: [outcome, receipt]
+                    properties:
+                      outcome:
+                        const: committed
+                      receipt:
+                        $ref: "#/components/schemas/Receipt"
+                  - type: object
+                    required: [outcome, operationId, closedAt]
+                    properties:
+                      outcome:
+                        const: closed_uncommitted
+                      operationId:
+                        type: string
+                        format: uuid
+                      closedAt:
+                        type: string
+                        format: date-time
+        default:
+          $ref: "#/components/responses/Error"
   /v1/sites/{siteId}/work/{workId}/claim/release:
     parameters:
       - $ref: "#/components/parameters/SiteId"
