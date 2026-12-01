@@ -1,6 +1,7 @@
 import type { NativeStackScreenProps } from "@react-navigation/native-stack"
 import type { Site } from "../../shared/contracts"
 import type { Login } from "../data/device"
+import { currentSiteRole, siteQueryScope } from "../data/site-access"
 
 export type RouteMap = {
   Sites: undefined
@@ -12,9 +13,7 @@ export type RouteMap = {
 export type Screen<T extends keyof RouteMap> = NativeStackScreenProps<RouteMap, T>
 export type Staff = { login: Login; sites: Site[]; onDenied: (siteId: string, error: unknown) => void }
 
-export const siteQueryScope = (token: string, siteId: string) => ["site", token, siteId]
-export const siteRoleKey = (site: Site) => [...site.roles].sort().join(",")
+export { siteQueryScope } from "../data/site-access"
 export function siteQueryKey(staff: Staff, siteId: string, ...key: string[]) {
-  const site = staff.sites.find((entry) => entry.id === siteId)
-  return [...siteQueryScope(staff.login.token, siteId), site ? siteRoleKey(site) : "", ...key]
+  return [...siteQueryScope(staff.login.token, siteId), currentSiteRole(staff.sites, siteId) ?? "", ...key]
 }

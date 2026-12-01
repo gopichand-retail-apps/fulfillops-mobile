@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
+import { createServer as createTlsServer, type ServerOptions } from "node:https"
 import { createDispatcher } from "./api.ts"
 import type { Database } from "./db.ts"
 import { allow, Failure } from "./failure.ts"
@@ -50,15 +51,21 @@ class Limits {
   }
 }
 
-export function createApi(db: Database, options: { port: number; log?: boolean }) {
+type ApiOptions = { port: number; log?: boolean } & (
+  | { https?: never }
+  | { https: { host: string; tls: ServerOptions } }
+)
+
+export function createApi(db: Database, options: ApiOptions) {
   const ingress = new Limits()
   const identities = new Limits()
   const authed = new Limits()
   const dispatch = createDispatcher(db, {
-    enterIdentity: () => identities.enter("local-auth", 24),
+    enterIdentity: () => identities.enter("auth", 24),
     enterStaff: (id) => authed.enter(id, 150),
   })
-  return createServer({ requestTimeout: 10000, headersTimeout: 6000, maxHeaderSize: 8192 }, async (req, res) => {
+  const timeouts = { requestTimeout: 10000, headersTimeout: 6000, maxHeaderSize: 8192 }
+  const handle = async (req: IncomingMessage, res: ServerResponse) => {
     const started = performance.now()
     const correlationId = randomUUID()
     res.setHeader("Cache-Control", "no-store")
@@ -68,10 +75,12 @@ export function createApi(db: Database, options: { port: number; log?: boolean }
     try {
       const port = options.port || (req.socket.localPort ?? 0)
       allow(
-        req.headers.host === `127.0.0.1:${port}` &&
+        req.headers.host === (options.https?.host ?? `127.0.0.1:${port}`) &&
           !req.headers.origin &&
           !req.headers["sec-fetch-site"] &&
-          !req.headers.forwarded,
+          !req.headers.forwarded &&
+          !req.headers["x-forwarded-host"] &&
+          !req.headers["x-forwarded-proto"],
         "ORIGIN_UNAVAILABLE",
         403,
       )
@@ -81,7 +90,7 @@ export function createApi(db: Database, options: { port: number; log?: boolean }
         "INVALID_HEADERS",
         400,
       )
-      finish = ingress.enter("loopback", 450)
+      finish = ingress.enter("orderflow", 450)
       const { status, data } = await dispatch({
         method: req.method ?? "GET",
         uri: req.url ?? "",
@@ -113,5 +122,8 @@ export function createApi(db: Database, options: { port: number; log?: boolean }
           }),
         )
     }
-  })
+  }
+  return options.https
+    ? createTlsServer({ ...options.https.tls, ...timeouts, minVersion: "TLSv1.2" }, handle)
+    : createServer(timeouts, handle)
 }

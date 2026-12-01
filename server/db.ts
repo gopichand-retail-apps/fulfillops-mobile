@@ -1,8 +1,17 @@
 import pg from "pg"
 export type Tx = pg.PoolClient
 export type Database = pg.Pool
+export type DatabaseRole = "app" | "owner"
+const deadlines = {
+  max: 8,
+  connectionTimeoutMillis: 2200,
+  idleTimeoutMillis: 10000,
+  statement_timeout: 4000,
+  lock_timeout: 2500,
+  idle_in_transaction_session_timeout: 5000,
+}
 
-export function openDatabase(value: string | undefined, role: "app" | "owner", environment: string | undefined) {
+export function openDatabase(value: string | undefined, role: DatabaseRole, environment: string | undefined) {
   if (!value || (environment !== "it" && environment !== "test")) {
     throw new Error("Select the isolated OrderFlow IT or test environment.")
   }
@@ -18,15 +27,7 @@ export function openDatabase(value: string | undefined, role: "app" | "owner", e
     url.hash
   )
     throw new Error("Expected an OrderFlow-specific loopback connection.")
-  return new pg.Pool({
-    connectionString: value,
-    max: 8,
-    connectionTimeoutMillis: 2200,
-    idleTimeoutMillis: 10000,
-    statement_timeout: 4000,
-    lock_timeout: 2500,
-    idle_in_transaction_session_timeout: 5000,
-  })
+  return new pg.Pool({ connectionString: value, ...deadlines })
 }
 
 export async function transact<T>(db: Database, operation: (tx: Tx) => Promise<T>, snapshot = false) {

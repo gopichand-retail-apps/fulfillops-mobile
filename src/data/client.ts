@@ -1,17 +1,11 @@
 import type { z } from "zod"
 import * as contracts from "../../shared/contracts"
+import { ApiError } from "./access"
+
+export { ApiError, accessDenied, accessFailure } from "./access"
 
 const configured = process.env.EXPO_PUBLIC_ORDERFLOW_ORIGIN
 export const origin = __DEV__ ? (configured ?? "http://127.0.0.1:5761") : configured
-export class ApiError extends Error {
-  readonly code: string
-  readonly status: number
-  constructor(code: string, status = 0) {
-    super(code)
-    this.code = code
-    this.status = status
-  }
-}
 type Options = { token?: string; payload?: unknown; key?: string; method?: string; signal?: AbortSignal }
 
 export async function request<T>(path: string, schema: z.ZodType<T>, options: Options = {}): Promise<T> {
@@ -34,10 +28,12 @@ export async function request<T>(path: string, schema: z.ZodType<T>, options: Op
     })
     if (!result.ok) {
       const data: unknown = await result.json().catch(() => undefined)
+      if (controller.signal.aborted) throw new ApiError("TIMEOUT")
       const problem = contracts.errorBody.safeParse(data)
       throw new ApiError(problem.success ? problem.data.code : "UNKNOWN", result.status)
     }
     const data: unknown = result.status === 204 ? undefined : await result.json()
+    if (controller.signal.aborted) throw new ApiError("TIMEOUT")
     return schema.parse(data)
   } catch (error) {
     if (error instanceof ApiError) throw error
@@ -48,17 +44,8 @@ export async function request<T>(path: string, schema: z.ZodType<T>, options: Op
   }
 }
 export const sitePath = (id: string, tail: string) => `/v1/sites/${id}/${tail}`
-export function readSites(token: string) {
-  return request("/v1/sites", contracts.sites, { token })
-}
-
-export function accessDenied(error: unknown): error is ApiError {
-  return (
-    error instanceof ApiError &&
-    (error.status === 401 ||
-      error.status === 403 ||
-      (error.status === 404 && ["SCOPE_UNAVAILABLE", "WORK_UNAVAILABLE", "LINE_UNAVAILABLE"].includes(error.code)))
-  )
+export function readSites(token: string, signal?: AbortSignal) {
+  return request("/v1/sites", contracts.sites, { token, signal })
 }
 
 export async function scoped<T>(onError: (error: unknown) => void, operation: () => Promise<T>): Promise<T> {

@@ -1,8 +1,8 @@
-import type { Database } from "../db.ts"
+import type { Tx } from "../db.ts"
 import { allow } from "../failure.ts"
 import type { Scope } from "../identity/session.ts"
 
-export async function readReport(db: Database, scope: Scope) {
+export async function readReport(db: Tx, scope: Scope) {
   allow(scope.roles.includes("supervisor"), "FORBIDDEN", 403)
   const result = await db.query<{
     timeZone: string

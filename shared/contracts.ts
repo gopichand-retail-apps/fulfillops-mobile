@@ -94,28 +94,32 @@ const line = z.object({
   approvedUnits: z.number().int().nonnegative(),
 })
 export const returnStatus = z.enum(["requested", "received", "inspected", "dispositioned"])
+export const returnLine = z.object({
+  id: uuid,
+  lineId: uuid,
+  units,
+  status: returnStatus,
+  condition: z.string().nullable(),
+  disposition: z.string().nullable(),
+})
+export const workEvent = z.object({
+  eventId: uuid,
+  type: z.string(),
+  at: stamp,
+  revision: version,
+  actorRef: uuid.optional(),
+})
+export const returnPage = z.object({ items: z.array(returnLine), nextCursor: uuid.optional() })
+export const historyPage = z.object({ items: z.array(workEvent), nextCursor: z.string().optional() })
 export const detail = z.object({
   work: summary,
   allowedActions: z.array(actions),
   lines: z.array(line).optional(),
   claim: claim.optional(),
-  history: z.array(
-    z.object({ eventId: uuid, type: z.string(), at: stamp, revision: version, actorRef: uuid.optional() }),
-  ),
+  history: z.array(workEvent),
   shortageId: uuid.optional(),
   packageId: uuid.optional(),
-  returns: z
-    .array(
-      z.object({
-        id: uuid,
-        lineId: uuid,
-        units,
-        status: returnStatus,
-        condition: z.string().nullable(),
-        disposition: z.string().nullable(),
-      }),
-    )
-    .optional(),
+  returns: z.array(returnLine).optional(),
 })
 export const receipt = z.object({
   operationId: uuid,
