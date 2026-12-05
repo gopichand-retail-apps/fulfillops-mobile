@@ -1,15 +1,17 @@
 import { useIsFocused } from "@react-navigation/native"
 import { useState } from "react"
 import { Alert, View } from "react-native"
-import type { Action, Detail } from "../../shared/contracts"
+import { type Action, type Detail, returnPage } from "../../shared/contracts"
 import { text } from "../shared/content"
 import { Button, Card, Copy, Field, styles } from "../shared/ui"
 import { choiceFields, type Form, lineActions, reasonActions, returnsAt } from "./action-fields"
 import Scanner from "./Scanner"
+import { PageControls, returnLabel, useWorkPage, type WorkPageTarget } from "./WorkPages"
 
 type Props = {
   action: Action
   details: Detail
+  target: WorkPageTarget
   form: Form
   setForm: (value: Form) => void
   submit: () => void
@@ -17,14 +19,25 @@ type Props = {
   restore: () => void
   busy: boolean
 }
-export default function ActionForm({ action, details, form, setForm, submit, save, restore, busy }: Props) {
+export default function ActionForm({
+  action,
+  details,
+  target,
+  form,
+  setForm,
+  submit,
+  save,
+  restore,
+  busy,
+}: Props) {
   const [scanner, setScanner] = useState(false)
   const focused = useIsFocused()
   const patch = (value: Partial<Form>) => setForm({ ...form, ...value })
   const patchDraft = (value: Partial<Form["draft"]>) => patch({ draft: { ...form.draft, ...value } })
   const choice = choiceFields[action]
   const state = returnsAt[action]
-  const returns = state ? (details.returns?.filter((row) => row.status === state) ?? []) : []
+  const returns = useWorkPage(target, { kind: "returns", schema: returnPage, enabled: !!state, status: state })
+  const returnReady = !returns.error && !returns.fetching && returns.items.some((row) => row.id === form.returnId)
   const line = details.lines?.find((item) => item.id === form.draft.lineId)
   const lineRequired = lineActions.includes(action)
   function confirm() {
@@ -146,17 +159,19 @@ export default function ActionForm({ action, details, form, setForm, submit, sav
         <Field label={text("physical")} value={form.physical} onChangeText={(physical) => patch({ physical })} />
       )}
       {state && (
-        <View style={styles.row}>
-          {returns.map((row) => (
+        <>
+          <PageControls page={returns} />
+          {returns.fetched && returns.items.length === 0 && <Copy kind="meta">{text("noEligibleReturns")}</Copy>}
+          {returns.items.map((row) => (
             <Button
               key={row.id}
-              label={`${details.lines?.find((line) => line.id === row.lineId)?.sku ?? row.id} · ${row.units}`}
+              label={returnLabel(row, details.lines)}
               secondary={row.id !== form.returnId}
               press={() => patch({ returnId: row.id })}
+              disabled={busy || returns.fetching || !!returns.error}
             />
           ))}
-          {returns.length === 0 && <Copy kind="meta">{text("noReturns")}</Copy>}
-        </View>
+        </>
       )}
       <Button
         label={text("confirm")}
@@ -165,7 +180,7 @@ export default function ActionForm({ action, details, form, setForm, submit, sav
           busy ||
           (lineRequired && !line) ||
           (!!choice && !form.option) ||
-          (!!state && !form.returnId) ||
+          (!!state && !returnReady) ||
           (action === "handoff" && !form.observed)
         }
       />

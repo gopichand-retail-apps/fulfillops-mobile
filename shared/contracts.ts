@@ -93,29 +93,36 @@ const line = z.object({
   pickedUnits: z.number().int().nonnegative(),
   approvedUnits: z.number().int().nonnegative(),
 })
+// Codes classify why units were short. The free-text reason stays required for the audit trail.
+export const shortageReason = z.enum(["not_found", "damaged", "wrong_bin", "other"])
 export const returnStatus = z.enum(["requested", "received", "inspected", "dispositioned"])
+export const returnLine = z.object({
+  id: uuid,
+  lineId: uuid,
+  units,
+  status: returnStatus,
+  condition: z.string().nullable(),
+  disposition: z.string().nullable(),
+})
+export const workEvent = z.object({
+  eventId: uuid,
+  type: z.string(),
+  at: stamp,
+  revision: version,
+  actorRef: uuid.optional(),
+  reasonCode: shortageReason.optional(),
+})
+export const returnPage = z.object({ items: z.array(returnLine), nextCursor: uuid.optional() })
+export const historyPage = z.object({ items: z.array(workEvent), nextCursor: z.string().optional() })
 export const detail = z.object({
   work: summary,
   allowedActions: z.array(actions),
   lines: z.array(line).optional(),
   claim: claim.optional(),
-  history: z.array(
-    z.object({ eventId: uuid, type: z.string(), at: stamp, revision: version, actorRef: uuid.optional() }),
-  ),
+  history: z.array(workEvent),
   shortageId: uuid.optional(),
   packageId: uuid.optional(),
-  returns: z
-    .array(
-      z.object({
-        id: uuid,
-        lineId: uuid,
-        units,
-        status: returnStatus,
-        condition: z.string().nullable(),
-        disposition: z.string().nullable(),
-      }),
-    )
-    .optional(),
+  returns: z.array(returnLine).optional(),
 })
 export const receipt = z.object({
   operationId: uuid,
@@ -144,7 +151,8 @@ export const pick = expected.extend({
   pickedEach: units,
   source: z.enum(["manual", "camera", "wedge"]),
 })
-export const shortage = expected.extend({ claimId: uuid, units, reason })
+// Optional so a client or retry without a code keeps the same request fingerprint; the server records "other".
+export const shortage = expected.extend({ claimId: uuid, units, reason, reasonCode: shortageReason.optional() })
 export const resolution = expected.extend({ decision: z.enum(["wait", "partial"]), reason })
 export const packing = expected.extend({
   reference,
@@ -175,6 +183,7 @@ export const report = z.object({
   oldestReleasedAt: stamp.nullable(),
   pickedUnits: z.number().int().nonnegative(),
   shortageUnits: z.number().int().nonnegative(),
+  shortageByReason: z.partialRecord(shortageReason, z.number().int().nonnegative()).default({}),
   averageHandoffMinutes: z.number().nullable(),
   unresolvedReturnUnits: z.number().int().nonnegative(),
 })

@@ -93,7 +93,11 @@ export async function reportShortage(
     body.units,
     body.reason,
   ])
-  return { status: "exception", recordId: id, details: { lineId, units: body.units, reason: body.reason } }
+  return {
+    status: "exception",
+    recordId: id,
+    details: { lineId, units: body.units, reason: body.reason, reasonCode: body.reasonCode ?? "other" },
+  }
 }
 export async function resolve(
   { tx, work }: Context,

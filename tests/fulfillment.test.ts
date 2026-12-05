@@ -1,56 +1,13 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
-import { once } from "node:events"
-import type { Server } from "node:http"
 import { test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { z } from "zod"
 import { type Database, openDatabase } from "../server/db.ts"
-import { createApi } from "../server/http.ts"
 import { bootstrap, invite, revoke } from "../server/identity/operator.ts"
 import * as contract from "../shared/contracts.ts"
+import { type Call, call, close, failure, listen, ok, operation, pwd } from "./http-fixture.ts"
 
-const pwd = "OrderFlow-only acceptance credential!"
-const operation = () => randomUUID()
-async function listen(db: Database) {
-  const api = createApi(db, { port: 0 })
-  api.listen(0, "127.0.0.1")
-  await once(api, "listening")
-  const address = api.address()
-  assert(address && typeof address !== "string")
-  return { api, base: `http://127.0.0.1:${address.port}` }
-}
-const close = (api: Server) =>
-  new Promise<void>((resolve, reject) => api.close((error) => (error ? reject(error) : resolve())))
-type Call = {
-  path: string
-  token?: string
-  payload?: unknown
-  key?: string
-  method?: string
-  headers?: Record<string, string>
-}
-async function call(base: string, input: Call) {
-  const headers: Record<string, string> = { ...input.headers }
-  if (input.token) headers.Authorization = `Bearer ${input.token}`
-  if (input.payload !== undefined) headers["Content-Type"] = "application/json"
-  if (input.key) headers["Idempotency-Key"] = input.key
-  const response = await fetch(base + input.path, {
-    headers,
-    method: input.method ?? (input.payload === undefined ? "GET" : "POST"),
-    body: input.payload === undefined ? undefined : JSON.stringify(input.payload),
-  })
-  const data: unknown = response.status === 204 ? undefined : await response.json()
-  return { status: response.status, data }
-}
-function ok<T>(response: Awaited<ReturnType<typeof call>>, schema: z.ZodType<T>, expected = 200) {
-  assert.equal(response.status, expected, JSON.stringify(response.data))
-  return schema.parse(response.data)
-}
-function failure(response: Awaited<ReturnType<typeof call>>, status: number, code: string) {
-  assert.equal(response.status, status, JSON.stringify(response.data))
-  assert.equal(contract.errorBody.parse(response.data).code, code)
-}
 async function racer(db: Database, workId: string, actions: [() => Promise<unknown>, () => Promise<unknown>]) {
   const gate = await db.connect()
   try {
@@ -74,6 +31,18 @@ async function racer(db: Database, workId: string, actions: [() => Promise<unkno
   } finally {
     gate.release()
   }
+}
+
+async function waitForLock(db: Database, pattern: string) {
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const waiting = await db.query(
+      "SELECT 1 FROM pg_stat_activity WHERE usename=current_user AND wait_event_type='Lock' AND query LIKE $1",
+      [pattern],
+    )
+    if (waiting.rowCount) return
+    await delay(25)
+  }
+  assert.fail("Expected the independent connection to wait for a lock")
 }
 
 test("isolated PostgreSQL fulfillment, replay and role denial", async (t) => {
@@ -260,6 +229,7 @@ test("isolated PostgreSQL fulfillment, replay and role denial", async (t) => {
   const claim = ok(won, contract.receipt, 201)
   assert.equal(claim.claim?.assigneeRef, winner.personId)
   failure(lost, 409, "ALREADY_CLAIMED")
+  assert.equal(z.object({ currentWork: z.unknown().optional() }).parse(lost.data).currentWork, undefined)
   failure(await read(loser.token, workPath), 404, "WORK_UNAVAILABLE")
   await close(service.api)
   service = await listen(db)
@@ -287,6 +257,7 @@ test("isolated PostgreSQL fulfillment, replay and role denial", async (t) => {
       expectedVersion,
       source: "manual",
     })
+  failure(await pick(operation(), lineA.sku, 1, 2), 404, "LINE_UNAVAILABLE")
   failure(await pick(lineA.id, "incorrect", 1, 2), 422, "WRONG_PRODUCT")
   failure(await pick(lineA.id, "BX-14", 3, 2), 422, "QUANTITY_EXCEEDS_REMAINING")
   failure(
@@ -584,6 +555,171 @@ test("isolated PostgreSQL fulfillment, replay and role denial", async (t) => {
   assert.equal(report.unresolvedReturnUnits, 0)
   assert.equal(report.timeZone, "America/Chicago")
   failure(await read(viewer.token, "/report"), 403, "FORBIDDEN")
+
+  // Use two real database connections to order the role edit and API command.
+  const grantWork = ok(
+    await mutate(supervisor.token, "/releases", release("grant-boundary")),
+    contract.receipt,
+    201,
+  )
+  const grantWorkPath = `/work/${grantWork.workId}`
+  const grantClaim = `${grantWorkPath}/claim`
+  const grantKey = operation()
+  const grantedBody = { expectedVersion: 1 }
+  const gate = await owner.connect()
+  let attempts: Promise<Awaited<ReturnType<typeof call>>[]> | undefined
+  try {
+    await gate.query("BEGIN")
+    await gate.query("UPDATE membership SET roles=ARRAY['support'] WHERE site_id=$1 AND person_id=$2", [
+      siteId,
+      pickerA.personId,
+    ])
+    attempts = Promise.all([
+      mutate(pickerA.token, grantClaim, grantedBody, grantKey),
+      mutate(pickerA.token, `/operations/${grantKey}/reconciliation`, {
+        tail: grantClaim.slice(1),
+        payload: grantedBody,
+      }),
+    ])
+    let blocked = false
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const waiting = await db.query<{ found: number }>(
+        `SELECT count(*)::int AS found FROM pg_stat_activity
+        WHERE usename=current_user AND wait_event_type='Lock' AND query LIKE 'SELECT business_id,roles FROM public.lock_orderflow_grant%'`,
+      )
+      if (waiting.rows[0]?.found === 2) {
+        blocked = true
+        break
+      }
+      await delay(25)
+    }
+    assert(blocked, "Both operations must wait for the independent grant update")
+    await gate.query("COMMIT")
+  } finally {
+    await gate.query("ROLLBACK")
+    gate.release()
+  }
+  assert(attempts)
+  for (const reply of await attempts) failure(reply, 403, "FORBIDDEN")
+  assert.equal(ok(await read(supervisor.token, grantWorkPath), contract.detail).work.revision, 1)
+  assert.equal(
+    (await owner.query("SELECT 1 FROM operation_closure WHERE operation_id=$1", [grantKey])).rowCount,
+    0,
+  )
+  await owner.query("UPDATE membership SET roles=ARRAY['picker'] WHERE site_id=$1 AND person_id=$2", [
+    siteId,
+    pickerA.personId,
+  ])
+  const granted = ok(await mutate(pickerA.token, grantClaim, grantedBody, grantKey), contract.receipt, 201)
+  assert.deepEqual(
+    ok(await mutate(pickerA.token, grantClaim, grantedBody, grantKey), contract.receipt, 201),
+    granted,
+  )
+  assert.equal(ok(await read(supervisor.token, grantWorkPath), contract.detail).history.length, 2)
+
+  const aggregateGate = await db.connect()
+  const roleConnection = await owner.connect()
+  try {
+    await aggregateGate.query("BEGIN")
+    await aggregateGate.query("SELECT 1 FROM work WHERE id=$1 FOR UPDATE", [grantWork.workId])
+    const releaseClaim = mutate(pickerA.token, `${grantClaim}/release`, {
+      expectedVersion: 2,
+      claimId: granted.claim?.id,
+      reason: "End of shift",
+    })
+    await waitForLock(db, "%FOR UPDATE OF w%")
+    const changeRole = roleConnection.query(
+      "UPDATE membership SET roles=ARRAY['support'] WHERE site_id=$1 AND person_id=$2",
+      [siteId, pickerA.personId],
+    )
+    await waitForLock(owner, "UPDATE membership SET roles=ARRAY['support']%")
+    await aggregateGate.query("COMMIT")
+    assert.equal(ok(await releaseClaim, contract.receipt, 201).revision, 3)
+    await changeRole
+  } finally {
+    await aggregateGate.query("ROLLBACK")
+    aggregateGate.release()
+    roleConnection.release()
+  }
+  failure(await read(pickerA.token, `/operations/${grantKey}`), 404, "RECEIPT_UNAVAILABLE")
+  await owner.query("UPDATE membership SET roles=ARRAY['picker'] WHERE site_id=$1 AND person_id=$2", [
+    siteId,
+    pickerA.personId,
+  ])
+
+  const ties: contract.Receipt[] = []
+  for (const suffix of ["one", "two", "three"]) {
+    ties.push(
+      ok(
+        await mutate(supervisor.token, "/releases", { ...release(`snapshot-${suffix}`), priority: 5 }),
+        contract.receipt,
+        201,
+      ),
+    )
+  }
+  const sorted = ties.map((receipt) => receipt.workId).sort()
+  const [firstSlot, hiddenSlot, currentSlot] = sorted
+  assert(firstSlot && hiddenSlot && currentSlot)
+  const snapshot = ok(await read(pickerB.token, "/work?limit=1"), contract.page)
+  assert.deepEqual(
+    snapshot.items.map(({ id }) => id),
+    [firstSlot],
+  )
+  assert(snapshot.nextCursor)
+  const movedPath = `/work/${hiddenSlot}/claim`
+  const movedKey = operation()
+  const moved = ok(await mutate(pickerB.token, movedPath, { expectedVersion: 1 }, movedKey), contract.receipt, 201)
+  const transferred = ok(
+    await mutate(supervisor.token, `${movedPath}/reassign`, {
+      expectedVersion: 2,
+      claimId: moved.claim?.id,
+      assigneeRef: pickerA.personId,
+      reason: "Next shift",
+    }),
+    contract.receipt,
+    201,
+  )
+  const second = ok(await read(pickerB.token, `/work?limit=1&cursor=${snapshot.nextCursor}`), contract.page)
+  assert.deepEqual(second.items, [])
+  assert(second.nextCursor)
+  assert.deepEqual(
+    ok(await read(pickerB.token, `/work?limit=1&cursor=${snapshot.nextCursor}`), contract.page),
+    second,
+  )
+  assert.equal(
+    ok(await read(pickerA.token, `/work/${hiddenSlot}`), contract.detail).claim?.id,
+    transferred.claim?.id,
+  )
+  failure(await read(pickerB.token, `/operations/${movedKey}`), 404, "RECEIPT_UNAVAILABLE")
+  failure(await mutate(pickerB.token, movedPath, { expectedVersion: 1 }, movedKey), 404, "WORK_UNAVAILABLE")
+  failure(
+    await mutate(pickerB.token, `/operations/${movedKey}/reconciliation`, {
+      tail: movedPath.slice(1),
+      payload: { expectedVersion: 1 },
+    }),
+    404,
+    "WORK_UNAVAILABLE",
+  )
+  const availableClaim = ok(
+    await mutate(pickerB.token, `/work/${currentSlot}/claim`, { expectedVersion: 1 }),
+    contract.receipt,
+    201,
+  )
+  const third = ok(await read(pickerB.token, `/work?limit=1&cursor=${second.nextCursor}`), contract.page)
+  assert.deepEqual(
+    third.items.map(({ id, revision, status }) => ({ id, revision, status })),
+    [{ id: currentSlot, revision: availableClaim.revision, status: "claimed" }],
+  )
+  await owner.query("UPDATE membership SET roles=ARRAY['support'] WHERE site_id=$1 AND person_id=$2", [
+    siteId,
+    pickerB.personId,
+  ])
+  failure(await read(pickerB.token, `/work?limit=1&cursor=${snapshot.nextCursor}`), 403, "GRANT_CHANGED")
+  assert.equal(
+    ok(await read(pickerB.token, `/work/${hiddenSlot}`), contract.detail).history[0]?.actorRef,
+    undefined,
+  )
+
   await owner.query(
     `INSERT INTO work(id,site_id,business_id,source_release,source_order,source_revision,
     release_authority,observed_at,priority)

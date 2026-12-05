@@ -1,7 +1,8 @@
 import type { Action, Detail, Status, Summary } from "../../shared/contracts.ts"
-import { type Database, type Tx, transact } from "../db.ts"
+import type { Database, Tx } from "../db.ts"
 import { allow } from "../failure.ts"
 import type { Scope } from "../identity/session.ts"
+import { historyPage, historyRows, returnPage, returnRows } from "./paging.ts"
 
 export type Work = {
   id: string
@@ -43,8 +44,8 @@ export function project(row: Work): Summary {
 export async function workRow(db: Database | Tx, scope: Scope, id: string, lock = false) {
   const row = (
     await db.query<Work>(
-      `SELECT ${columns} ${workSource} WHERE w.site_id=$1 AND w.id=$2 ${lock ? "FOR UPDATE OF w" : ""}`,
-      [scope.siteId, id],
+      `SELECT ${columns} ${workSource} WHERE w.site_id=$1 AND w.business_id=$2 AND w.id=$3 ${lock ? "FOR UPDATE OF w" : ""}`,
+      [scope.siteId, scope.businessId, id],
     )
   ).rows[0]
   allow(row, "WORK_UNAVAILABLE", 404)
@@ -70,16 +71,17 @@ export function allowedActions(work: Work, scope: Scope): Action[] {
       if (work.status === "claimed") actions.push("release_claim")
     }
   }
+  if (work.status === "handed_over" && grants.some((role) => role === "supervisor" || role === "handoff"))
+    actions.push("open_return")
   if (grants.includes("supervisor")) {
     if (active(work.status)) actions.push("reassign")
     if (work.status === "exception") actions.push("resolve")
     if (work.status !== "handed_over" && work.status !== "cancelled") actions.push("cancel")
-    if (work.status === "handed_over") actions.push("open_return", "disposition")
+    if (work.status === "handed_over") actions.push("disposition")
   }
   if (grants.includes("packer") && work.status === "picked") actions.push("pack")
   if (grants.includes("handoff") && work.status === "packed") actions.push("handoff")
-  if (grants.includes("handoff") && work.status === "handed_over")
-    actions.push("open_return", "receive", "inspect")
+  if (grants.includes("handoff") && work.status === "handed_over") actions.push("receive", "inspect")
   return actions
 }
 
@@ -92,37 +94,29 @@ export function fullDetail(scope: Scope, work: Work) {
   )
 }
 
-export function readDetail(db: Database, scope: Scope, workId: string): Promise<Detail> {
-  return transact(db, (tx) => readDetailSnapshot(tx, scope, workId), true)
-}
-
-async function readDetailSnapshot(db: Tx, scope: Scope, workId: string): Promise<Detail> {
+async function visibleWork(db: Tx, scope: Scope, workId: string) {
   const work = await workRow(db, scope, workId)
   const full = fullDetail(scope, work)
   allow(full || scope.roles.includes("support"), "WORK_UNAVAILABLE", 404)
-  const history = (
-    await db.query<{ id: string; type: string; at: Date; revision: number; actor: string }>(
-      "SELECT id,type,at,revision,actor FROM work_event WHERE work_id=$1 ORDER BY revision DESC LIMIT 50",
-      [workId],
-    )
-  ).rows.map((event) => ({
-    eventId: event.id,
-    type: event.type,
-    at: event.at.toISOString(),
-    revision: event.revision,
-    actorRef: full ? event.actor : undefined,
-  }))
+  return { work, full }
+}
+
+export async function readWorkPage(db: Tx, scope: Scope, workId: string, page: string, query: URLSearchParams) {
+  const { full } = await visibleWork(db, scope, workId)
+  if (page === "history") return historyPage(db, workId, full, query)
+  allow(full, "WORK_UNAVAILABLE", 404)
+  return returnPage(db, workId, query)
+}
+
+export async function readDetail(db: Tx, scope: Scope, workId: string): Promise<Detail> {
+  const { work, full } = await visibleWork(db, scope, workId)
+  const history = await historyRows(db, workId, full, { limit: 50 })
   const result: Detail = { work: project(work), allowedActions: full ? allowedActions(work, scope) : [], history }
   if (full) {
     const lines = await linesFor(db, workId)
     const progress = await db.query<{ shortage: string | null; package: string | null }>(
       `SELECT (SELECT id FROM shortage WHERE work_id=$1 AND resolved_at IS NULL) AS shortage,
         (SELECT id FROM package WHERE work_id=$1) AS package`,
-      [workId],
-    )
-    const returns = await db.query<NonNullable<Detail["returns"]>[number]>(
-      `SELECT id,line_id AS "lineId",requested_units AS units,status,condition,disposition
-        FROM return_line WHERE work_id=$1 ORDER BY id LIMIT 100`,
       [workId],
     )
     result.lines = lines.map((line) => ({
@@ -137,7 +131,7 @@ async function readDetailSnapshot(db: Tx, scope: Scope, workId: string): Promise
     result.claim = work.claim_id && work.assignee ? { id: work.claim_id, assigneeRef: work.assignee } : undefined
     result.shortageId = progress.rows[0]?.shortage ?? undefined
     result.packageId = progress.rows[0]?.package ?? undefined
-    result.returns = returns.rows
+    result.returns = await returnRows(db, workId, { limit: 100 })
   }
   return result
 }

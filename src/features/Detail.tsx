@@ -4,14 +4,15 @@ import { useEffect, useRef, useState } from "react"
 import { View } from "react-native"
 import { z } from "zod"
 import { type Action, detail, uuid } from "../../shared/contracts"
-import { ApiError, accessDenied, request, scoped, sitePath } from "../data/client"
+import { ApiError, accessDenied, accessFailure, request, scoped, sitePath } from "../data/client"
 import { getLocal, type Pending, readPending, recover, saveLocal, sendOperation, siteScope } from "../data/device"
-import { message, text } from "../shared/content"
+import { text } from "../shared/content"
 import { Button, Card, Copy, ErrorNotice, Loading, Page, styles } from "../shared/ui"
 import ActionForm from "./ActionForm"
 import { newForm, workOperation } from "./action-fields"
 import { OperationCard } from "./Recovery"
 import { type Screen, type Staff, siteQueryKey } from "./types"
+import { ActivityList, ReturnList } from "./WorkPages"
 
 const pickDraft = z.object({
   lineId: uuid,
@@ -32,6 +33,7 @@ export default function Detail({ route, staff }: Screen<"Detail"> & { staff: Sta
   const [notice, setNotice] = useState<"submitted" | "draftSaved" | "closedUncommitted">()
   const [error, setError] = useState<unknown>()
   const [busy, setBusy] = useState(false)
+  const [checkingProjection, setCheckingProjection] = useState(false)
   const running = useRef(false)
   const client = useQueryClient()
   const query = useQuery({
@@ -62,10 +64,27 @@ export default function Detail({ route, staff }: Screen<"Detail"> & { staff: Sta
       active = false
     }
   }, [scope, workId, valid, focused])
-  const denied = accessDenied(query.error)
-  const current = denied ? undefined : query.data
+  const denied = accessDenied(query.error) || accessFailure(query.error) === "work"
+  const current = denied || checkingProjection ? undefined : query.data
   const live = !!query.data && !query.isError
   const allowDraft = !live && !denied && !!current?.allowedActions.includes("pick")
+  async function confirmProjection() {
+    const checked = await query.refetch()
+    if (checked.isSuccess) setCheckingProjection(false)
+  }
+  const pageTarget = {
+    staff,
+    siteId,
+    workId,
+    reviewVisibility: () => {
+      setCheckingProjection(true)
+      void confirmProjection()
+    },
+  }
+  function refreshDetail() {
+    void client.invalidateQueries({ queryKey: siteQueryKey(staff, siteId, "detail-pages", workId) })
+    return confirmProjection()
+  }
   async function mutate(skipAction = false) {
     if (running.current || !pendingReady || denied || (!pending && (!action || !current || !live))) return
     if (pending && !skipAction) return
@@ -82,12 +101,12 @@ export default function Detail({ route, staff }: Screen<"Detail"> & { staff: Sta
       setAction(undefined)
       setNotice(result?.outcome === "closed_uncommitted" ? "closedUncommitted" : "submitted")
       void client.invalidateQueries({ queryKey: siteQueryKey(staff, siteId, "queue") })
-      await query.refetch()
+      await refreshDetail()
     } catch (error) {
       staff.onDenied(siteId, error)
       setError(error)
       await readPending(scope, workId).then(setPending).catch(setError)
-      void query.refetch()
+      void refreshDetail()
     } finally {
       running.current = false
       setBusy(false)
@@ -120,15 +139,15 @@ export default function Detail({ route, staff }: Screen<"Detail"> & { staff: Sta
   if (!current)
     return (
       <Page>
-        {query.isPending ? (
+        {query.isPending || query.isFetching ? (
           <Loading />
         ) : (
           <>
-            <ErrorNotice error={query.error} />
+            <ErrorNotice error={query.error ?? new ApiError("WORK_UNAVAILABLE", 404)} />
             <Button
               label={text("retry")}
               press={() => {
-                void query.refetch()
+                void confirmProjection()
               }}
             />
           </>
@@ -158,7 +177,7 @@ export default function Detail({ route, staff }: Screen<"Detail"> & { staff: Sta
             secondary
             label={text("refresh")}
             press={() => {
-              void query.refetch()
+              void refreshDetail()
             }}
           />
         </Card>
@@ -169,7 +188,9 @@ export default function Detail({ route, staff }: Screen<"Detail"> & { staff: Sta
           <Copy>{text(notice)}</Copy>
         </View>
       )}
-      {pending && <OperationCard pending={pending} busy={busy} resolve={() => void mutate(true)} />}
+      {pending && current.lines && (
+        <OperationCard pending={pending} busy={busy} resolve={() => void mutate(true)} />
+      )}
       {pendingReady && !pending && (live || allowDraft) && (
         <View style={styles.row}>
           {current.allowedActions
@@ -198,6 +219,7 @@ export default function Detail({ route, staff }: Screen<"Detail"> & { staff: Sta
           key={action}
           action={action}
           details={current}
+          target={pageTarget}
           form={form}
           setForm={setForm}
           submit={() => {
@@ -224,26 +246,8 @@ export default function Detail({ route, staff }: Screen<"Detail"> & { staff: Sta
           ))}
         </Card>
       )}
-      {!!current.returns?.length && (
-        <Card>
-          <Copy kind="h2">{text("returns")}</Copy>
-          {current.returns.map((row) => (
-            <Copy key={row.id}>
-              {text(row.status)} · {row.units} EA{row.disposition ? ` · ${message(row.disposition)}` : ""}
-            </Copy>
-          ))}
-        </Card>
-      )}
-      <Card>
-        <Copy kind="h2">{text("history")}</Copy>
-        {current.history.length === 0 && <Copy>{text("emptyHistory")}</Copy>}
-        {current.history.map((event) => (
-          <View key={event.eventId} style={{ gap: 4 }}>
-            <Copy>{message(event.type)}</Copy>
-            <Copy kind="meta">{new Date(event.at).toLocaleString()}</Copy>
-          </View>
-        ))}
-      </Card>
+      {current.lines && work.status === "handed_over" && <ReturnList target={pageTarget} lines={current.lines} />}
+      <ActivityList target={pageTarget} />
     </Page>
   )
 }
