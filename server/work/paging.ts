@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { type ReturnStatus, returnStatus, uuid, version } from "../../shared/contracts.ts"
+import { type ReturnStatus, returnStatus, shortageReason, uuid, version } from "../../shared/contracts.ts"
 import type { Tx } from "../db.ts"
 import { allow, check } from "../failure.ts"
 
@@ -25,8 +25,15 @@ export function queryValues(values: URLSearchParams) {
 
 export async function historyRows(db: Tx, workId: string, full: boolean, query: HistoryQuery) {
   const rows = (
-    await db.query<{ id: string; type: string; at: Date; revision: number; actor: string }>(
-      `SELECT id,type,at,revision,actor FROM work_event
+    await db.query<{
+      id: string
+      type: string
+      at: Date
+      revision: number
+      actor: string
+      reason_code: string | null
+    }>(
+      `SELECT id,type,at,revision,actor,details->>'reasonCode' AS reason_code FROM work_event
         WHERE work_id=$1 AND ($2::int IS NULL OR revision<$2) ORDER BY revision DESC LIMIT $3`,
       [workId, query.cursor ?? null, query.limit],
     )
@@ -37,6 +44,7 @@ export async function historyRows(db: Tx, workId: string, full: boolean, query: 
     at: event.at.toISOString(),
     revision: event.revision,
     actorRef: full ? event.actor : undefined,
+    reasonCode: full && event.reason_code ? shortageReason.parse(event.reason_code) : undefined,
   }))
 }
 

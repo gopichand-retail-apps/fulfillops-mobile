@@ -1,5 +1,68 @@
 # Native release evidence
 
+## December 4, 2026 · Coded shortage reasons, recovery boundaries and shift documentation
+
+**Source.** Branch `feature/orderflow-exception-codes-and-operator-docs`, created from `fix/return-pagination-and-grants` at `8cbe8fea2925d05f21496b94446c1ffa62c8c372`. `git fetch origin` left `origin/main` at `a5b08f4fd3e2b8d5bfa21ed1ad5bf4a3ff3c33de`, which is already an ancestor of the branch, so nothing needed merging. The changes are in the working tree and are **not committed or pushed**.
+
+**Environment.** Windows 11, workspace Node 24.15.0 (the shell default, Node 22.13.1, was not used for any check), PostgreSQL 18.7 on a dedicated loopback cluster (`127.0.0.1:5763`, started from this checkout's `.local/postgres`, using server binaries from a sibling checkout read-only), API on `127.0.0.1:5761`, Metro on `5762`. Emulator `OrderFlow_IT_API35` on `emulator-5596`; its identity was confirmed with `adb -s emulator-5596 emu avd name`. Two other emulators were already running (`RetailPulse_RPA_API35` on 5590 and `ShopSenseMobile_IT_API35` on 5594) and were not touched. **Dataset.** Synthetic only: one business, one site ("Dock 1"), five orders in different states, a shift lead holding all four warehouse roles and one picker. The emulator ran the existing debug development client; no native code changed, so no APK or AAB was built.
+
+**Gap list and order.** (1) Shortages carried only free text, so history and the report could not classify them. (2) A claim has no timer; the behavior was undocumented. (3) Three invariants had no direct test: replay after session expiry and restart, revocation between return pages and during recovery, and a grant at another site. (4) The README and architecture guide did not serve someone on shift. (5) The connected profile (provider sign-in, hosted qualification, connectors) is unbuilt. Order: write the invariant tests, then take (1) test first, then the UI, then the documents, then these records. (2) is documented, not changed.
+
+| Gate | Observed result |
+| --- | --- |
+| Baseline at `8cbe8fe` | **Passed.** `tsc --noEmit`, `biome lint`, and the four named files (`fulfillment`, `return-pages`, `device-recovery`, `site-navigation`): 5 tests, 0 failures. |
+| Invariant tests, `tests/recovery-boundaries.test.ts` | **Passed, no product defect found.** (a) A pick is committed, its reply is dropped, the session is aged past the 30-minute idle limit (401), the API restarts, the person signs in again and replays the same key. The original receipt returns, `work_line.picked_units` is 1, there is one `line.pick` event with the receipt's revision, and one receipt. A different body for the key is `IDEMPOTENCY_MISMATCH`. After a supervisor reassigns the claim, the new holder gets `RECEIPT_UNAVAILABLE` and `VERSION_CONFLICT`, the old holder gets `WORK_UNAVAILABLE`, and picked units stay 1. (b) After a grant is revoked between return pages, the next page, detail, history, receipt, queue, reconciliation and replay all return 404 `SCOPE_UNAVAILABLE`; return rows, the receipt and the received status are unchanged and **no closure row was written**. (c) A picker with a grant at site B gets 404 for every read and write at site A and sees only an empty queue at B. Two expected values in my first draft (stale-version 409 and receipts being actor-bound) were corrected to the documented behavior. |
+| Coded shortage reason, `tests/exception-reasons.test.ts` | **Red, then green.** First run failed because the strict schema rejected `reasonCode` (the "unknown code" assertion could not yet be meaningful). After the change: an unknown code is 422 `INVALID_INPUT`, 11 units on a 10-unit line is `QUANTITY_EXCEEDS_REMAINING` with no event written, a coded shortage and a legacy shortage without a code are accepted, SQL over `work_event.details` returns `damaged: 2` and `other: 1`, history shows the code to full readers and hides it from a support reader, and `report.shortageByReason` equals the SQL sum. No migration; schema stays at 4. |
+| Static and format | **Passed.** `npm.cmd run typecheck`, `npm.cmd run lint`, `npm.cmd run format:check` (59 files), `git diff --check`. |
+| `npm.cmd run coverage` | **Passed.** 11 tests, 0 failures, 0 skipped, including `release-config.test.ts`. Configured scope: **99.20% lines, 96.26% branches, 100% functions** against the 90% gates. Uncovered lines remain in `operator.ts` (28-37) and `routes.ts` (140, 199). |
+| Android bundle | **Passed.** `npm.cmd exec --no -- expo export --platform android --output-dir .local/d12/bundle-android` produced a Hermes bytecode bundle, SHA-256 `37ab90af1bb3c20c15bc2080050f9c5bde1fb99c6b75e36ea8d08cec52565ed9`. This identifies the JavaScript only. |
+| Emulator journey (real UI, existing dev client, current Metro) | **Passed.** Signed in as the shift lead, opened the site and queue (all filters visible, packed and claimed orders listed), opened a released order, **Claim work** (Committed, revision 2), **Confirm pick** by typing `00042` for 2 units (`00042 · 2/2 EA`, revision 3), **Report shortage** for `LX-22` with reason **Not found in bin** (Activity shows it at revision 4), opened the **Operations report** (Not found in bin 1, Damaged 1). Independent SQL matched each result: 2 picked units and one pick event; shortage units by code `damaged 1`, `not_found 1`. The tap-through scenarios were driven with `uiautomator` and `adb input`, not a committed script. |
+| Emulator interruption and recovery | **Passed for the pre-delivery case.** The API process this task started was stopped, **Confirm handoff** was sent on a packed order, and the screen showed a dated saved view with **Confirmation pending**, key `2ac6e301-ce5e-4706-b632-4b781150cf8a` and **Recover operation**. After restarting the API, one tap recovered it: **Handed over** at revision 6. SQL showed exactly one receipt for that key and one `work.handoff` event. The committed-reply-lost case is covered by the PostgreSQL tests above and by the earlier recorded emulator runs, not repeated here. |
+| Emulator return inspection | **Passed.** On a handed-over order with a received return, **Record inspection** with condition **Opened** moved the return to **Inspected** (revision 9). No other table changed; OrderFlow has no inventory or payment tables. |
+| Operator path | **Passed.** `npm.cmd run operator -- invite <site> readme-check picker`, then `POST /v1/invitation-redemptions` (enrolled), `POST /v1/sessions` (43-character token), `GET /v1/sites` (one site, role `picker`). A second redemption of the same invitation was HTTP 409. `operator bootstrap` and a clean-machine `npm ci` and cluster initialization were **not** re-run: the cluster superuser secret is deleted after first setup. |
+| Polling budget | **Measured once.** 11 API requests in 60 seconds with the queue screen focused (about 660 per device-hour). See [capacity estimate](INFRASTRUCTURE-AND-COST.md#polling-budget-and-0-capacity-estimate). Database statements per request were not measured. |
+| Documentation | **Passed.** A link checker run from outside the repository resolved 115 relative links, 9 images (valid PNG signatures, alt text over 40 characters) and every `#L` source anchor in `README.md` and `docs/03-ARCHITECTURE.md` with zero failures, and each anchor lands on the symbol it names. Mermaid blocks were written to standard syntax but were **not** rendered by a Mermaid parser here. |
+| FulfillOps contract (read only) | **Connector blocked.** `FulfillOps/fulfillops-backend` at `3e779ec` exposes `GET /summary`, `/orders`, `/orders/:id`, `/returns` and `POST /orders/:id/actions`. The role comes from a demo-session cookie, idempotency is an in-memory map capped at 1,000 entries, and orders carry no employee, business or site and no durable claim. See [architecture section 17](03-ARCHITECTURE.md#17-cross-system-prerequisites). |
+| Hosted staging, Neon, Play track, production | **Unrun.** Authorization to create or reuse accounts, projects or store records was not given. |
+| Physical device and ARM64 | **Unrun.** No physical phone was used. Camera scanning was not exercised on the emulator; manual SKU entry was. |
+| Provider sign-in (Google, Microsoft, Apple, Facebook) | **Not implemented.** Sign-in remains staff ID and password with operator invitations. A local token fixture could not verify a live provider. |
+
+| Screenshot (synthetic, `OrderFlow_IT_API35`) | SHA-256 |
+| --- | --- |
+| [orderflow-queue-states.png](evidence/orderflow-queue-states.png) | `d0462c363d63da72aa5a996f4cdad925d70b25b02b7fd3b96358a591aff75a53` |
+| [orderflow-claimed.png](evidence/orderflow-claimed.png) | `0e434179bfe47505bc6af4e1dedf77c06a7dde5fab2ffcbb7004a3aed028eb2f` |
+| [orderflow-pick-result.png](evidence/orderflow-pick-result.png) | `19d40a5aee9b101e0bc94b94dee00a52db8886e965f6206a62890483d3c20d60` |
+| [orderflow-shortage-reason.png](evidence/orderflow-shortage-reason.png) | `28e0859ac061644cc53fef7b0a849f204a8dc36b6bf126e24c5ab0f27fb6d516` |
+| [orderflow-shortage-recorded.png](evidence/orderflow-shortage-recorded.png) | `c9664f5ed120414ee9b22fb1daf01df55993ed2e0f02d14450c677bf639fb8bc` |
+| [orderflow-report.png](evidence/orderflow-report.png) | `f2d04c067fdb96947523e8e8be6444d3a427e6373c65a950ea6227b9b8e7e9d0` |
+| [orderflow-interrupted.png](evidence/orderflow-interrupted.png) | `5cad4189236020d88ad9f93f7b49c5a73e12dd3ea94879c94a045a0649d908d8` |
+| [orderflow-recovered.png](evidence/orderflow-recovered.png) | `2c5adb31fd7e64a8dbf4c38e3791fce4be9b3fa38806db828e60a14cfc1ce8d8` |
+| [orderflow-return-inspected.png](evidence/orderflow-return-inspected.png) | `761ba5f8afc7542e53a476b6d1b3ba919016ae1d35cd60ba43cbb56e00ed4192` |
+
+The older `orderflow-picked.png` is retained as historical evidence and is no longer used in the README.
+
+**Commands.**
+
+```powershell
+node --env-file=.local/test.env server/migrate.ts
+npm.cmd run typecheck; npm.cmd run lint; npm.cmd run format:check; git diff --check
+node --env-file=.local/test.env --test tests/recovery-boundaries.test.ts
+node --env-file=.local/test.env --test tests/exception-reasons.test.ts
+npm.cmd run coverage
+npm.cmd exec --no -- expo export --platform android --output-dir .local/d12/bundle-android
+```
+
+**Behavior to know.** Claims have no timer. Only `claim.release` (before the first pick), `claim.reassign` and `work.cancel` end one, and finishing the pick leaves the claim row open so the **Mine** filter keeps listing completed work. This is current behavior, documented in [architecture section 12](03-ARCHITECTURE.md#12-keys-units-revisions-and-lifetimes), and recommended as the next improvement in the README. Incremental spend was $0.
+
+**Open owner actions.**
+
+| Item | Owner | Exact next check |
+| --- | --- | --- |
+| Supabase issuer for the four providers | Product owner | Create a dedicated project per environment with public sign-up disabled. Register each provider (Google, Microsoft Azure, Apple, Facebook) with the app's permanent package scheme as the redirect, then confirm on a physical phone that sign-in returns to the app, cancel returns cleanly, an expired session re-authenticates, an unprovisioned person gets no identity in the closed pool and no site grant, and a revoked grant fails the next request including receipt replay. |
+| Neon qualification | Product owner and operator | Create a dedicated project, run `server/migrate.ts` twice, then repeat the two-picker race and encrypted restore from [cost and rollout](INFRASTRUCTURE-AND-COST.md) against it, recording region and actual plan headroom. |
+| FulfillOps, CommerceHub, StockSync, PayBridge | Each producer | The shapes and acceptance checks in [architecture section 17](03-ARCHITECTURE.md#17-cross-system-prerequisites). Until each passes, the dependent control stays absent. |
+| Permanent Android identity, signing and Play track | Account owner | As in the entries below. |
+
 ## November 29–30, 2026 · V7 Android release rehearsal
 
 OrderFlow branch `fix/return-pagination-and-grants` was already based on fetched `origin/main` at `a5b08f4fd3e2b8d5bfa21ed1ad5bf4a3ff3c33de`. The local release source checkpoint was created with a separate Git index and archived to `.local/v7/build-source-verified.tar`. Its Git tree is `7daf601a685bc957e0480ae14b32bbd84e666ced`. That tree includes the intended V6 work. The branch retained its local modifications and untracked sources.

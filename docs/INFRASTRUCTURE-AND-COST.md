@@ -38,3 +38,31 @@ On November 28, 2026, Cloudflare published 100,000 requests/day and 10 ms CPU pe
 The active queue and foreground grant refresh each poll every 10 seconds. A queue first-page request issues three application statements for session, grant and work plus transaction control. A grant poll issues two statements. With five staff on the queue for two hours, those polls estimate 7,200 HTTP requests and 18,000 application statements, or 25,200 statements if BEGIN and COMMIT are metered. At twenty staff for eight hours, the same estimate is 115,200 requests and 288,000 application statements before transaction control. Extra pages, detail reads, writes, retries and shared workloads increase usage. Treat these figures as sizing estimates. Measure busy-hour statements, CPU, cold starts, lock contention and quota exhaustion before sizing a pilot. On a transient service or quota error, date the retained authorized data and keep uncertain commands pending.
 
 For an authorized pilot, snapshot and reconcile migration counts for work, lines, returns, events and receipts in a clean synthetic target. Roll out the schema 4 API before installing the new client. Verify the legacy detail with the prior client and the new return and activity routes with the new client. Verify authorization, pagination across instances, claim races, first/late delivery, outage and receipt recovery before admitting the first site. Rehearse rollback and measure recovery time. Pause the pilot on authorization mismatch, conflicting work, quota exhaustion or ambiguous effects. Keep closures and receipts and forward-repair with a closure-aware version. The owner must designate an operations contact and approve the HTTPS endpoint, workload and retention before opening access.
+
+## Polling budget and $0 capacity estimate
+
+Measured on December 4, 2026 against the local API with one emulator holding the queue screen in the foreground: **11 requests in 60 seconds** (the app refetches the queue and the site grants every 10 seconds while focused; see `refetchInterval` in `src/features/Queue.tsx` and `src/App.tsx`). That is about 660 requests per device-hour and about 5,300 per 8-hour shift. A hosted free allowance of 100,000 requests per day, as published on November 28, 2026, therefore covers roughly 18 devices kept on the queue all shift, before any action, detail or report traffic. Database statements per request were **not measured**: the 100,000-statement Hyperdrive allowance may be the tighter limit and needs a statement count from the target runtime.
+
+| Item | Local figure | Free-plan check still owed by the owner |
+| --- | --- | --- |
+| API host (one Node process) | Queue snapshots and rate-limit windows are process-local, so use a single instance | Account headroom, region, CPU per request, cold-start behavior |
+| Authentication | Staff ID and password verified by Argon2id in the API (64 MiB, 3 passes per sign-in) | CPU per sign-in on the target runtime. A managed issuer's monthly active-user limit if one is adopted |
+| Connections | One direct TLS connection per transaction. The API admits at most 8 concurrent requests per process (`Limits` in `server/http.ts`) | Provider connection limit and pooler transaction mode |
+| Storage | Seven-day report window; receipts and events are append-only | 1 GB per project (published). Estimate growth from event counts at the pilot |
+| Backups | Encrypted `pg_dump` restore rehearsed in 10.4 s for 204 returns | Provider retention window and restore tooling |
+| Egress | Responses are small JSON pages (queue limit 25, returns 20, history 20) | Provider egress allowance |
+
+At quota exhaustion the app behaves like an outage: reads keep a dated saved view, changes stay as **Confirmation pending**, and recovery delivers them once service returns.
+
+## Provider cutover and rollback (prepared, not executed)
+
+No cutover has been run. This is the procedure to rehearse on synthetic data with separate authorization for any hosted resource.
+
+1. **Inventory and back up the source.** Record row counts for `work`, `work_line`, `claim`, `work_event`, `operation_receipt`, `operation_closure`, `return_line`, `person`, `membership` and `staff_session`, plus domain totals: picked units per work, return units by status, and shortage units by reason. Take an encrypted dump.
+2. **Migrate a copy.** Restore into an empty target with the owner role, run `server/migrate.ts` twice (apply, then verify checksums), and confirm legacy IDs, pending receipts and grants are preserved.
+3. **Compare.** Counts and domain totals must match exactly. Any difference stops the cutover.
+4. **Quiesce the old writer.** Stop the source API, then re-run the comparison, then catch up any rows written since the copy.
+5. **Switch.** Point the new API at the target and check `/readyz`. Keep `EXPO_PUBLIC_ORDERFLOW_ORIGIN` unchanged for installed clients if the origin does not move.
+6. **Verify.** Two pickers race one order; recover a pending key; revoke a grant and confirm the next request is denied.
+
+**Rollback before the first new write:** restart the old API on the untouched source. **After new writes:** do not restore the old copy over them. Recover forward: fix the service, or replay reconciled operations by key, because receipts and closures make replay safe. Keep the old source read-only until the target is verified.

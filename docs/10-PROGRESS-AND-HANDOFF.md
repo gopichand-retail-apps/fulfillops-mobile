@@ -14,6 +14,10 @@ The owner approved continuing the architecture and implementation. The app sourc
 
 Stage A inspected the [Retail master brief](../../../docs/RETAIL_PLATFORM_MASTER_BRIEF.md), [common rules](../../../docs/PORTFOLIO_COMMON_AGENT_RULEBOOK.md), [isolated IT environment](../../../docs/IT_ENVIRONMENT.md), [IT evidence](../../../docs/IT_VALIDATION.md) and the [integration source boundaries](03-ARCHITECTURE.md#1-observed-boundaries). The supplied instruction archives remain byte-identical.
 
+## Latest change
+
+December 4, 2026: shortages now carry an optional reason code (`not_found`, `damaged`, `wrong_bin`, `other`) that is validated, stored in the audit event, shown in Activity to full readers and counted by reason in the report. Three recovery and access invariants gained direct PostgreSQL tests. The README and architecture guide were rewritten for shift use. Measured results, what was not run and the open owner actions are in [release evidence](RELEASE-EVIDENCE.md#december-4-2026--coded-shortage-reasons-recovery-boundaries-and-shift-documentation). Claims have no timer; that is current behavior and the recommended next improvement.
+
 ## Current evidence
 
 | Work | Evidence |

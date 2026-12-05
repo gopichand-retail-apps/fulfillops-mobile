@@ -1633,6 +1633,10 @@ components:
         actorRef:
           type: string
           format: uuid
+        reasonCode:
+          type: string
+          enum: [not_found, damaged, wrong_bin, other]
+          description: Present on line.shortage events for readers who may see full work detail.
     ReturnStatus:
       type: string
       enum: [requested, received, inspected, dispositioned]
@@ -2090,6 +2094,14 @@ components:
           type: integer
           minimum: 0
           maximum: 9007199254740991
+        shortageByReason:
+          type: object
+          description: Shortage units in the report window by reason code. Events recorded without a code count as other.
+          propertyNames:
+            enum: [not_found, damaged, wrong_bin, other]
+          additionalProperties:
+            type: integer
+            minimum: 0
       required:
         - timeZone
         - asOf
@@ -2201,6 +2213,10 @@ components:
           type: string
           minLength: 1
           maxLength: 240
+        reasonCode:
+          type: string
+          enum: [not_found, damaged, wrong_bin, other]
+          description: Optional for older clients. A missing code is recorded as other.
       required:
         - expectedVersion
         - claimId

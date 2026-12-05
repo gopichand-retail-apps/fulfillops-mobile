@@ -158,6 +158,7 @@ export function ActivityList({ target }: { target: WorkPageTarget }) {
           <Copy kind="meta">
             {text("revision")} {event.revision} · {new Date(event.at).toLocaleString()}
           </Copy>
+          {event.reasonCode && <Copy kind="meta">{text(event.reasonCode)}</Copy>}
         </View>
       ))}
     </Card>
