@@ -1,16 +1,20 @@
+import { androidRelease } from "./tools/release-profile.mjs"
+
+const release = androidRelease(process.env)
 const debug = process.env.ORDERFLOW_DEBUG === "1"
+const androidPackage = release?.packageId ?? (debug ? "com.orderflowmobile.app.dev" : "com.orderflowmobile.app.it")
 
 export default {
   name: "OrderFlow",
   slug: "orderflow",
   version: "0.1.0",
-  scheme: debug ? "orderflow-dev" : "orderflow-it",
+  scheme: release ? androidPackage : debug ? "orderflow-dev" : "orderflow-it",
   userInterfaceStyle: "automatic",
   updates: { enabled: false },
   icon: "./assets/orderflow.png",
   android: {
-    package: debug ? "com.orderflowmobile.app.dev" : "com.orderflowmobile.app.it",
-    versionCode: 1,
+    package: androidPackage,
+    versionCode: release?.versionCode ?? 1,
     allowBackup: false,
     adaptiveIcon: { foregroundImage: "./assets/mark.png", backgroundColor: "#403B86" },
     blockedPermissions: [
@@ -28,7 +32,7 @@ export default {
   },
   plugins: [
     ["expo-splash-screen", { image: "./assets/mark.png", imageWidth: 140, backgroundColor: "#403B86" }],
-    ["expo-dev-client", { launchMode: "most-recent" }],
+    ["expo-dev-client", { launchMode: "most-recent", addGeneratedScheme: !release }],
     ["expo-secure-store", { configureAndroidBackup: false, faceIDPermission: false }],
     [
       "expo-camera",
@@ -40,5 +44,6 @@ export default {
     ],
     "expo-sqlite",
     "./tools/android-privacy.mjs",
+    ...(release ? ["./tools/android-release.mjs"] : []),
   ],
 }

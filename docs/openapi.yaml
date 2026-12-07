@@ -322,6 +322,40 @@ paths:
           $ref: "#/components/responses/Error"
         default:
           $ref: "#/components/responses/Error"
+  /v1/sites/{siteId}/work/{workId}/history:
+    parameters:
+      - $ref: "#/components/parameters/SiteId"
+      - $ref: "#/components/parameters/WorkId"
+    get:
+      operationId: listWorkHistory
+      summary: List work activity in decreasing revision order, with actor references redacted for support.
+      parameters:
+        - $ref: "#/components/parameters/DetailPageLimit"
+        - name: cursor
+          in: query
+          description: Exclusive upper revision returned as nextCursor on the preceding page.
+          schema:
+            type: string
+            pattern: '^[1-9][0-9]{0,9}$'
+      responses:
+        "200":
+          description: Work activity. Newer activity is visible when restarting from the first page.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkHistoryPage"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "422":
+          $ref: "#/components/responses/Error"
+        "429":
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/Error"
   /v1/sites/{siteId}/work/{workId}/claim:
     parameters:
       - $ref: "#/components/parameters/SiteId"
@@ -842,6 +876,40 @@ paths:
     parameters:
       - $ref: "#/components/parameters/SiteId"
       - $ref: "#/components/parameters/WorkId"
+    get:
+      operationId: listWorkReturns
+      summary: List returns in UUID order for staff with full work visibility.
+      parameters:
+        - $ref: "#/components/parameters/DetailPageLimit"
+        - name: cursor
+          in: query
+          description: Exclusive lower UUID returned as nextCursor on the preceding page.
+          schema:
+            type: string
+            format: uuid
+        - name: status
+          in: query
+          schema:
+            $ref: "#/components/schemas/ReturnStatus"
+      responses:
+        "200":
+          description: Current projected returns matching the filter.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkReturnPage"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          $ref: "#/components/responses/Error"
+        "422":
+          $ref: "#/components/responses/Error"
+        "429":
+          $ref: "#/components/responses/Error"
+        "503":
+          $ref: "#/components/responses/Error"
     post:
       operationId: requestReturn
       summary: Reserve eligible delivered units for intake.
@@ -1067,6 +1135,14 @@ components:
       scheme: bearer
       bearerFormat: Opaque expiring staff session
   parameters:
+    DetailPageLimit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
     SiteId:
       name: siteId
       in: path
@@ -1535,6 +1611,18 @@ components:
           enum:
             - release.create
             - work.claim
+            - claim.release
+            - claim.reassign
+            - line.pick
+            - line.shortage
+            - shortage.resolve
+            - work.pack
+            - work.handoff
+            - work.cancel
+            - return.open
+            - return.receive
+            - return.inspect
+            - return.disposition
         at:
           type: string
           format: date-time
@@ -1543,6 +1631,53 @@ components:
           minimum: 1
           maximum: 2147483647
         actorRef:
+          type: string
+          format: uuid
+        reasonCode:
+          type: string
+          enum: [not_found, damaged, wrong_bin, other]
+          description: Present on line.shortage events for readers who may see full work detail.
+    ReturnStatus:
+      type: string
+      enum: [requested, received, inspected, dispositioned]
+    WorkHistoryPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/WorkEvent"
+        nextCursor:
+          type: string
+          pattern: '^[1-9][0-9]{0,9}$'
+    WorkReturnPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [id, lineId, units, status, condition, disposition]
+            properties:
+              id:
+                type: string
+                format: uuid
+              lineId:
+                type: string
+                format: uuid
+              units:
+                type: integer
+                minimum: 1
+                maximum: 10000
+              status:
+                $ref: "#/components/schemas/ReturnStatus"
+              condition:
+                type: [string, "null"]
+              disposition:
+                type: [string, "null"]
+        nextCursor:
           type: string
           format: uuid
     WorkDetail:
@@ -1959,6 +2094,14 @@ components:
           type: integer
           minimum: 0
           maximum: 9007199254740991
+        shortageByReason:
+          type: object
+          description: Shortage units in the report window by reason code. Events recorded without a code count as other.
+          propertyNames:
+            enum: [not_found, damaged, wrong_bin, other]
+          additionalProperties:
+            type: integer
+            minimum: 0
       required:
         - timeZone
         - asOf
@@ -2070,6 +2213,10 @@ components:
           type: string
           minLength: 1
           maxLength: 240
+        reasonCode:
+          type: string
+          enum: [not_found, damaged, wrong_bin, other]
+          description: Optional for older clients. A missing code is recorded as other.
       required:
         - expectedVersion
         - claimId

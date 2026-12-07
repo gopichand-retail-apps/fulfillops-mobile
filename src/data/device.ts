@@ -3,7 +3,7 @@ import * as SecureStore from "expo-secure-store"
 import { openDatabaseAsync } from "expo-sqlite"
 import { z } from "zod"
 import { type Reconciliation, receipt, reconciliation } from "../../shared/contracts"
-import { ApiError, origin, request, sitePath } from "./client"
+import { ApiError, accessFailure, origin, request, sitePath } from "./client"
 
 const loginSchema = z.object({ login: z.string(), token: z.string(), expiresAt: z.string() })
 export type Login = z.infer<typeof loginSchema>
@@ -182,7 +182,7 @@ export async function sendOperation(
     await settle(options, pending, true)
     return result
   } catch (error) {
-    if (definitiveRejection(error)) await settle(options, pending, false)
+    if (definitiveRejection(error) || accessFailure(error) === "action") await settle(options, pending, false)
     throw error
   }
 }

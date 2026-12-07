@@ -1,27 +1,26 @@
 import { DarkTheme, DefaultTheme, type LinkingOptions, NavigationContainer } from "@react-navigation/native"
 import { createNativeStackNavigator } from "@react-navigation/native-stack"
-import { focusManager, QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query"
+import { focusManager, QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Component, type ReactNode, useEffect, useRef, useState } from "react"
 import { Alert, AppState, Linking, useColorScheme } from "react-native"
 import { SafeAreaProvider } from "react-native-safe-area-context"
 import { z } from "zod"
-import { uuid } from "../shared/contracts"
-import { ApiError, accessDenied, readSites, request } from "./data/client"
+import { type Site, uuid } from "../shared/contracts"
+import { ApiError, accessDenied, accessFailure, readSites, request } from "./data/client"
 import { clearReadCache, forgetLogin, type Login, prepareSignOut, storedLogin } from "./data/device"
+import { grantKey, matchesSiteResponse, siteQueryScope, siteRoleKey } from "./data/site-access"
 import Auth from "./features/Auth"
 import WorkDetail from "./features/Detail"
 import Queue from "./features/Queue"
 import Recovery from "./features/Recovery"
 import Release from "./features/Release"
-import { type RouteMap, type Screen, siteQueryScope, siteRoleKey } from "./features/types"
+import type { RouteMap, Screen } from "./features/types"
 import { text } from "./shared/content"
 import { Button, Card, Copy, ErrorNotice, Loading, Page } from "./shared/ui"
 
-const client = new QueryClient({
-  defaultOptions: { queries: { retry: false, staleTime: 3000 }, mutations: { retry: false } },
-})
 const Stack = createNativeStackNavigator<RouteMap>()
-const schemes = ["orderflow-dev://", "orderflow-it://"]
+const releaseId = process.env.EXPO_PUBLIC_ORDERFLOW_ANDROID_PACKAGE_ID
+const schemes = releaseId ? [`${releaseId}://`] : ["orderflow-dev://", "orderflow-it://"]
 function allowedLink(url: string | null | undefined) {
   if (!url) return null
   const matched = /^orderflow-(?:dev|it):\/\/sites\/([^/]+)\/work\/([^/]+)$/.exec(url)
@@ -73,25 +72,47 @@ function Workspace({
   const [sessionDenied, setSessionDenied] = useState(false)
   const [denied, setDenied] = useState<Record<string, ApiError>>({})
   const [checkingSite, setCheckingSite] = useState<string>()
+  const [verifying, setVerifying] = useState<Record<string, boolean>>({})
+  const client = useQueryClient()
   const theme = useColorScheme() === "dark" ? DarkTheme : DefaultTheme
   const grants = useQuery({
-    queryKey: ["grants", login.token],
-    queryFn: () => readSites(login.token),
+    queryKey: grantKey(login.token),
+    queryFn: ({ signal }) => readSites(login.token, signal),
     refetchOnWindowFocus: "always",
+    refetchInterval: 10000,
   })
   const sites = grants.data?.sites ?? []
   const grantError = accessDenied(grants.error) ? grants.error : undefined
   const invalid = sessionDenied || grantError?.status === 401
+  const refreshGrants = grants.refetch
+  async function retrySite(siteId: string) {
+    const refreshed = await refreshGrants()
+    if (!refreshed.isSuccess) return
+    client.removeQueries({ queryKey: siteQueryScope(login.token, siteId) })
+    setVerifying((previous) => ({ ...previous, [siteId]: false }))
+    setDenied((previous) => {
+      const next = { ...previous }
+      delete next[siteId]
+      return next
+    })
+  }
   function onDenied(siteId: string, error: unknown) {
-    if (!accessDenied(error)) return
-    if (error.status === 401) setSessionDenied(true)
-    else setDenied((previous) => (previous[siteId] ? previous : { ...previous, [siteId]: error }))
+    if (!(error instanceof ApiError)) return
+    const current = client.getQueryData<{ sites: Site[] }>(grantKey(login.token))
+    if (!matchesSiteResponse(current, sites, siteId)) return
+    const failure = accessFailure(error)
+    if (failure === "session") setSessionDenied(true)
+    if (failure === "site") {
+      setDenied((previous) => (previous[siteId] ? previous : { ...previous, [siteId]: error }))
+      void refreshGrants({ cancelRefetch: false })
+    }
+    if (failure === "grant") {
+      setVerifying((previous) => ({ ...previous, [siteId]: true }))
+      void retrySite(siteId)
+    }
+    if (failure === "work" || failure === "action") void refreshGrants({ cancelRefetch: false })
   }
   const staff = { login, sites, onDenied }
-  const refreshGrants = grants.refetch
-  useEffect(() => {
-    if (Object.keys(denied).length && !invalid) void refreshGrants()
-  }, [denied, invalid, refreshGrants])
   useEffect(() => {
     const roles = new Map(grants.data?.sites.map((site) => [site.id, siteRoleKey(site)]))
     client.removeQueries({
@@ -101,7 +122,7 @@ function Workspace({
         return invalid || !!grantError || !!denied[id] || (!!grants.data && roles.get(id) !== queryKey[3])
       },
     })
-  }, [denied, grantError, grants.data, invalid, login.token])
+  }, [client, denied, grantError, grants.data, invalid, login.token])
 
   async function exit(discardDrafts = false) {
     if (ending.current) return
@@ -201,24 +222,24 @@ function Workspace({
   function siteScreenContent(siteId: string, routeKey: string, content: ReactNode) {
     const site = sites.find((entry) => entry.id === siteId)
     const error = denied[siteId]
-    if (!site || error) {
+    if (!site || error || verifying[siteId]) {
       return (
         <Page>
-          <ErrorNotice error={error ?? new ApiError("SCOPE_UNAVAILABLE")} />
+          {verifying[siteId] && site && !error ? (
+            <>
+              <Copy>{text("checkingAccess")}</Copy>
+              <ErrorNotice error={grants.error} />
+            </>
+          ) : (
+            <ErrorNotice error={error ?? new ApiError("SCOPE_UNAVAILABLE")} />
+          )}
           <Button
             label={text("retry")}
-            disabled={checkingSite !== undefined}
+            disabled={checkingSite !== undefined || grants.isFetching}
             press={async () => {
               setCheckingSite(siteId)
               try {
-                const refreshed = await refreshGrants()
-                if (!refreshed.isSuccess || !refreshed.data.sites.some((entry) => entry.id === siteId)) return
-                client.removeQueries({ queryKey: siteQueryScope(login.token, siteId) })
-                setDenied((previous) => {
-                  const next = { ...previous }
-                  delete next[siteId]
-                  return next
-                })
+                await retrySite(siteId)
               } finally {
                 setCheckingSite(undefined)
               }
@@ -261,6 +282,21 @@ function Workspace({
   )
 }
 
+function Session(props: Parameters<typeof Workspace>[0]) {
+  const [client] = useState(
+    () =>
+      new QueryClient({
+        defaultOptions: { queries: { retry: false, staleTime: 3000 }, mutations: { retry: false } },
+      }),
+  )
+  useEffect(() => () => client.clear(), [client])
+  return (
+    <QueryClientProvider client={client}>
+      <Workspace {...props} />
+    </QueryClientProvider>
+  )
+}
+
 export default function App() {
   const [login, setLogin] = useState<Login>()
   const [ready, setReady] = useState(false)
@@ -283,27 +319,22 @@ export default function App() {
   }, [])
   return (
     <SafeAreaProvider>
-      <QueryClientProvider client={client}>
-        <ScreenBoundary>
-          {!ready ? (
-            <Page>
-              <Loading />
-            </Page>
-          ) : login ? (
-            <Workspace
-              key={login.token}
-              login={login}
-              onExit={() => setLogin(undefined)}
-              onReauthenticate={(value) => {
-                client.clear()
-                setLogin(value)
-              }}
-            />
-          ) : (
-            <Auth onLogin={setLogin} />
-          )}
-        </ScreenBoundary>
-      </QueryClientProvider>
+      <ScreenBoundary>
+        {!ready ? (
+          <Page>
+            <Loading />
+          </Page>
+        ) : login ? (
+          <Session
+            key={login.token}
+            login={login}
+            onExit={() => setLogin(undefined)}
+            onReauthenticate={setLogin}
+          />
+        ) : (
+          <Auth onLogin={setLogin} />
+        )}
+      </ScreenBoundary>
     </SafeAreaProvider>
   )
 }

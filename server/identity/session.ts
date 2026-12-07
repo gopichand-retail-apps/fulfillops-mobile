@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto"
 import type { z } from "zod"
 import type { inviteInput, Role, signInInput } from "../../shared/contracts.ts"
-import { type Database, transact } from "../db.ts"
+import { type Database, type Tx, transact } from "../db.ts"
 import { allow, Failure } from "../failure.ts"
 import { digest, hashPassword, token, verifyPassword } from "./credentials.ts"
 
 export type Actor = { id: string; sessionId: string }
-export type Scope = { siteId: string; businessId: string; roles: Role[]; actor: Actor }
+export type SiteActor = { siteId: string; actor: Actor }
+export type Scope = SiteActor & { businessId: string; roles: Role[] }
 
 export async function signIn(db: Database, input: z.infer<typeof signInInput>) {
   const found = await db.query<{ id: string; password_hash: string }>(
@@ -79,15 +80,22 @@ export async function listSites(db: Database, actor: Actor) {
   return { sites: result.rows }
 }
 
-export async function authorize(db: Database, actor: Actor, siteId: string): Promise<Scope> {
-  const result = await db.query<{ business_id: string; roles: Role[] }>(
-    `SELECT s.business_id,m.roles FROM membership m
-    JOIN site s ON s.id=m.site_id WHERE m.person_id=$1 AND m.site_id=$2 AND m.revoked_at IS NULL`,
-    [actor.id, siteId],
+export async function authorize(db: Tx, subject: SiteActor, lock = false): Promise<Scope> {
+  const { actor, siteId } = subject
+  const result = await db.query<{ business_id: string | null; roles: Role[] | null }>(
+    lock
+      ? "SELECT business_id,roles FROM public.lock_orderflow_grant($1,$2,$3)"
+      : `SELECT s.business_id,m.roles FROM staff_session ss JOIN person p ON p.id=ss.person_id
+        LEFT JOIN membership m ON m.person_id=p.id AND m.site_id=$3 AND m.revoked_at IS NULL
+        LEFT JOIN site s ON s.id=m.site_id
+        WHERE ss.digest=$1 AND p.id=$2 AND p.disabled_at IS NULL
+        AND ss.expires_at>clock_timestamp() AND ss.last_seen_at>clock_timestamp()-interval '30 minutes'`,
+    [actor.sessionId, actor.id, siteId],
   )
   const grant = result.rows[0]
-  allow(grant, "SCOPE_UNAVAILABLE", 404)
-  return { siteId, businessId: grant.business_id, roles: grant.roles, actor }
+  allow(grant, "UNAUTHENTICATED", 401)
+  allow(grant.business_id && grant.roles, "SCOPE_UNAVAILABLE", 404)
+  return { ...subject, businessId: grant.business_id, roles: grant.roles }
 }
 
 export async function signOut(db: Database, actor: Actor) {

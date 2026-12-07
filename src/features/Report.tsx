@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { report } from "../../shared/contracts"
+import { report, shortageReason } from "../../shared/contracts"
 import { accessDenied, request, scoped, sitePath } from "../data/client"
 import { text } from "../shared/content"
 import { Card, Copy, ErrorNotice, Loading } from "../shared/ui"
@@ -39,6 +39,12 @@ export default function Report({ staff, siteId }: { staff: Staff; siteId: string
       {rows.map(([key, value]) => (
         <Copy key={key}>{`${text(key)} · ${value}`}</Copy>
       ))}
+      {shortageReason.options.map((code) => {
+        const units = data.shortageByReason[code]
+        return units ? (
+          <Copy key={code} kind="meta">{`${text("reportShort")} · ${text(code)} · ${units}`}</Copy>
+        ) : null
+      })}
     </Card>
   )
 }

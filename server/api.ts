@@ -1,7 +1,7 @@
 import { inviteInput, signInInput, uuid } from "../shared/contracts.ts"
 import type { Database } from "./db.ts"
 import { allow, check } from "./failure.ts"
-import { authenticate, authorize, enroll, listSites, signIn, signOut } from "./identity/session.ts"
+import { authenticate, enroll, listSites, signIn, signOut } from "./identity/session.ts"
 import { schemaVersion } from "./schema.ts"
 import { fulfillment } from "./work/routes.ts"
 
@@ -54,9 +54,8 @@ export function createDispatcher(db: Database, admission: Admission) {
         return { status: 200, data: await listSites(db, actor) }
       const route = /^\/v1\/sites\/([^/]+)\/(.+)$/.exec(url.pathname)
       allow(route?.[2], "ROUTE_UNAVAILABLE", 404)
-      const scope = await authorize(db, actor, check(uuid, route[1]))
       return await work({
-        scope,
+        subject: { actor, siteId: check(uuid, route[1]) },
         method,
         tail: route[2],
         query: url.searchParams,

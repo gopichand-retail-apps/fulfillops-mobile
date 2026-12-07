@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import { pathToFileURL } from "node:url"
 import { type Database, openDatabase, transact } from "./db.ts"
+import { openHostedDatabase } from "./hosted-db.ts"
 import { migrations, schemaVersion } from "./schema.ts"
 
 export async function migrate(db: Database) {
@@ -31,7 +32,11 @@ export async function migrate(db: Database) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const pool = openDatabase(process.env.ORDERFLOW_MIGRATION_URL, "owner", process.env.ORDERFLOW_ENV)
+  const env = process.env
+  const pool =
+    env.ORDERFLOW_ENV === "it" || env.ORDERFLOW_ENV === "test"
+      ? openDatabase(env.ORDERFLOW_MIGRATION_URL, "owner", env.ORDERFLOW_ENV)
+      : openHostedDatabase(env, "owner")
   try {
     await migrate(pool)
     console.log(`OrderFlow schema ${schemaVersion} ready.`)

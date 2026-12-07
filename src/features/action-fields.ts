@@ -42,12 +42,13 @@ const creator: Record<Action, (input: Input) => Target> = {
       source: draft.source,
     },
   }),
-  shortage: ({ detail, form: { draft } }) => ({
-    tail: `lines/${draft.lineId}/shortages`,
+  shortage: ({ detail, form }) => ({
+    tail: `lines/${form.draft.lineId}/shortages`,
     fields: {
       claimId: detail.claim?.id,
-      units: Number(draft.units),
-      reason: draft.reason,
+      units: Number(form.draft.units),
+      reason: form.draft.reason,
+      reasonCode: form.option,
     },
   }),
   resolve: ({ detail, form }) => ({
@@ -96,6 +97,7 @@ export function workOperation(action: Action, detail: Detail, form: Form) {
   return { tail: `work/${detail.work.id}/${tail}`, payload: { expectedVersion: detail.work.revision, ...fields } }
 }
 export const choiceFields: Partial<Record<Action, { label: Label; options: Label[] }>> = {
+  shortage: { label: "shortageReason", options: ["not_found", "damaged", "wrong_bin", "other"] },
   resolve: { label: "decision", options: ["wait", "partial"] },
   handoff: { label: "decision", options: ["pickup", "carrier_transfer"] },
   inspect: { label: "condition", options: ["intact", "opened", "damaged", "unknown"] },

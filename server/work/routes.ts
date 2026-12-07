@@ -1,12 +1,12 @@
 import type { z } from "zod"
 import type { Role } from "../../shared/contracts.ts"
 import * as schemas from "../../shared/contracts.ts"
-import type { Database, Tx } from "../db.ts"
+import { type Database, type Tx, transact } from "../db.ts"
 import { check, Failure } from "../failure.ts"
-import type { Scope } from "../identity/session.ts"
+import { authorize, type Scope, type SiteActor } from "../identity/session.ts"
 import { changeWork, createRelease, getReceipt, type Outcome, reconcileOperation } from "./commands.ts"
 import { WorkQueue } from "./queue.ts"
-import { readDetail, type Work } from "./records.ts"
+import { readDetail, readWorkPage, type Work } from "./records.ts"
 import { readReport } from "./reports.ts"
 import { openReturn, progressReturn } from "./returns.ts"
 import * as transition from "./transitions.ts"
@@ -117,26 +117,36 @@ export function fulfillment(db: Database) {
   return async (exchange: {
     method: string
     tail: string
-    scope: Scope
+    subject: SiteActor
     query: URLSearchParams
     body: () => Promise<unknown>
     operation: () => string
     correlationId: string
   }) => {
-    const { method, tail, scope } = exchange
-    if (method === "GET" && tail === "work")
-      return { status: 200, data: await queue.list(db, scope, exchange.query) }
-    if (method === "GET" && tail === "report") return { status: 200, data: await readReport(db, scope) }
+    const { method, tail, subject, query } = exchange
     const work = workPath.exec(tail)
-    const operation = /^operations\/([^/]+)$/.exec(tail)
+    if (method === "GET") {
+      const data = await transact(
+        db,
+        async (tx) => {
+          const scope = await authorize(tx, subject)
+          if (tail === "work") return queue.list(tx, scope, query)
+          if (tail === "report") return readReport(tx, scope)
+          if (work && !work[2]) return readDetail(tx, scope, check(schemas.uuid, work[1]))
+          if (work && (work[2] === "returns" || work[2] === "history"))
+            return readWorkPage(tx, scope, check(schemas.uuid, work[1]), work[2], query)
+          const operation = /^operations\/([^/]+)$/.exec(tail)
+          if (operation) return getReceipt(tx, scope, check(schemas.uuid, operation[1]), rolesFor)
+          throw new Failure(404, "ROUTE_UNAVAILABLE")
+        },
+        true,
+      )
+      return { status: 200, data }
+    }
     const reconciliation = /^operations\/([^/]+)\/reconciliation$/.exec(tail)
-    if (method === "GET" && work && !work[2])
-      return { status: 200, data: await readDetail(db, scope, check(schemas.uuid, work[1])) }
-    if (method === "GET" && operation)
-      return { status: 200, data: await getReceipt(db, scope, check(schemas.uuid, operation[1]), rolesFor) }
     if (method === "POST" && reconciliation) {
       const { tail: original, payload } = check(schemas.reconciliationInput, await exchange.body())
-      const base = { scope, key: check(schemas.uuid, reconciliation[1]), correlationId: exchange.correlationId }
+      const base = { subject, key: check(schemas.uuid, reconciliation[1]), correlationId: exchange.correlationId }
       if (original === "releases") {
         const input = check(schemas.releaseInput, payload)
         return { status: 200, data: await reconcileOperation(db, { ...base, ...releaseCommand }, input) }
@@ -157,7 +167,7 @@ export function fulfillment(db: Database) {
       const data = await createRelease(
         db,
         {
-          scope,
+          subject,
           key: exchange.operation(),
           correlationId: exchange.correlationId,
           ...releaseCommand,
@@ -172,7 +182,7 @@ export function fulfillment(db: Database) {
         const { route, workId, resource } = target
         const body = route.parse(await exchange.body())
         const command = {
-          scope,
+          subject,
           key: exchange.operation(),
           correlationId: exchange.correlationId,
           name: route.name,
@@ -180,7 +190,7 @@ export function fulfillment(db: Database) {
           workId,
           expectedVersion: body.expectedVersion,
         }
-        const data = await changeWork(db, command, { resource, body }, (tx, w) =>
+        const data = await changeWork(db, command, { resource, body }, (tx, w, scope) =>
           route.transition({ tx, work: w, scope }, resource, body),
         )
         return { status: 201, data }
